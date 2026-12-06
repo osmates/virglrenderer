@@ -717,7 +717,13 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
 
    mem->device = dev;
    mem->might_export_to_share = might_export_to_share;
-   mem->property_flags = property_flags;
+   /* shm is host memory: a blob of it maps as the driver's type does, even where
+    * the spoofed type the guest asked for is device local only
+    */
+   mem->property_flags =
+      (blob_info.valid_fd_types & (1 << VIRGL_RESOURCE_FD_SHM))
+         ? physical_dev->driver_mem_type_flags[alloc_info->memoryTypeIndex]
+         : property_flags;
    mem->valid_fd_types = blob_info.valid_fd_types;
    mem->udmabuf_fd = blob_info.udmabuf_fd;
    mem->gbm_bo = blob_info.gbm_bo;
