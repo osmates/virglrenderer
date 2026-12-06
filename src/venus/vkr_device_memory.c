@@ -509,6 +509,20 @@ vkr_fix_import_info(struct vkr_context *ctx,
    }
 }
 
+/* Whether memory is shared between contexts only as shm imported as host memory.
+ * The guest's Venus replaces the handle types an application asks for with the
+ * renderer's, and such a host has none, so an export carries no handle type.
+ */
+static inline bool
+vkr_shares_memory_as_shm(UNUSED const struct vkr_physical_device *physical_dev)
+{
+#ifdef __APPLE__
+   return physical_dev->EXT_external_memory_host;
+#else
+   return false;
+#endif
+}
+
 static VkResult
 vkr_fix_export_info(struct vkr_device *dev,
                     VkMemoryAllocateInfo *alloc_info,
@@ -523,7 +537,8 @@ vkr_fix_export_info(struct vkr_device *dev,
    /* strip the original export_info from the pNext chain */
    vkr_pnext_set_next(prev_of_export_info, export_info->pNext);
 
-   if (is_import || !export_info->handleTypes)
+   if (is_import ||
+       (!export_info->handleTypes && !vkr_shares_memory_as_shm(physical_dev)))
       return VK_SUCCESS;
 
    if (physical_dev->gbm_device)
@@ -662,7 +677,8 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
    if (prev_of_export_info) {
       const VkExportMemoryAllocateInfo *export_info =
          vkr_pnext_get_next(prev_of_export_info);
-      might_export_to_share = !is_import && export_info->handleTypes;
+      might_export_to_share = !is_import && (export_info->handleTypes ||
+                                             vkr_shares_memory_as_shm(physical_dev));
 
       /* translate driver export info into renderer export info in place */
       args->ret =
