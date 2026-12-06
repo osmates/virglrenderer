@@ -488,7 +488,13 @@ vkr_fix_import_info(struct vkr_context *ctx,
       const VkDeviceSize alignment =
          physical_dev->host_ptr_props.minImportedHostPointerAlignment;
       struct vkr_shm *shm = vkr_shm_create(res->u.fd, res->size, alignment);
-      if (!shm || alloc_info->allocationSize > shm->size) {
+      if (!shm) {
+         vkr_log("failed to import res %u: cannot map its shm", res->res_id);
+         return false;
+      }
+      if (alloc_info->allocationSize > shm->size) {
+         vkr_log("failed to import res %u: allocation size %" PRIu64 " for res size %zu",
+                 res->res_id, alloc_info->allocationSize, res->size);
          vkr_shm_destroy(shm);
          return false;
       }
