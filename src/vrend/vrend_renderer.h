@@ -116,6 +116,16 @@ struct vrend_resource {
    uint32_t blob_id;
    struct list_head head;
    bool is_imported;
+
+   /* A shm blob typed by PIPE_RESOURCE_SET_TYPE: the blob's memory, mapped
+    * here, holds the texture's one linear plane at shm_offset. A copy or blit
+    * takes the pixels it reads from the memory first and puts the ones it
+    * wrote back after.
+    */
+   void *shm_map;
+   uint64_t shm_map_size;
+   uint64_t shm_offset;
+   uint32_t shm_stride;
 };
 
 #define VIRGL_TEXTURE_NEED_SWIZZLE        (1 << 0)
