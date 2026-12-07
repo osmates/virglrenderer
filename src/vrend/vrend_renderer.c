@@ -28,6 +28,9 @@
 #include <unistd.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#ifndef WIN32
+#include <sys/mman.h>
+#endif
 #include <errno.h>
 #include "pipe/p_shader_tokens.h"
 
@@ -9263,6 +9266,9 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
 #ifdef WIN32
    if (res->d3d_tex2d)
       res->d3d_tex2d->lpVtbl->Release(res->d3d_tex2d);
+#else
+   if (res->shm_map)
+      munmap(res->shm_map, res->shm_map_size);
 #endif
    free(res);
 }
@@ -11020,6 +11026,95 @@ static bool resource_dest_contains_box(struct vrend_resource *src_res,
    return resource_contains_box(dst_res, &dst_box, dst_level);
 }
 
+/* Moves the pixels of a box of a shm blob's texture between the blob's memory
+ * and the texture, through a copy of their own, so that the guest writing the
+ * memory meanwhile changes nothing the transfer already read. The box is
+ * clipped to the texture, which the blob's memory holds whole.
+ */
+static void vrend_resource_shm_transfer(struct vrend_context *ctx,
+                                        struct vrend_resource *res,
+                                        uint32_t level,
+                                        const struct pipe_box *box,
+                                        int transfer_mode)
+{
+   struct pipe_box clipped;
+   struct vrend_transfer_info info = { 0 };
+   struct iovec iov;
+   uint64_t row, first;
+   char *data;
+   int x0, y0, x1, y1;
+   int ret;
+
+   if (!res->shm_map || level != 0 || box->z != 0 || box->depth != 1)
+      return;
+
+   x0 = MIN2(box->x, box->x + box->width);
+   x1 = MAX2(box->x, box->x + box->width);
+   y0 = MIN2(box->y, box->y + box->height);
+   y1 = MAX2(box->y, box->y + box->height);
+   x0 = CLAMP(x0, 0, (int)res->base.width0);
+   x1 = CLAMP(x1, 0, (int)res->base.width0);
+   y0 = CLAMP(y0, 0, (int)res->base.height0);
+   y1 = CLAMP(y1, 0, (int)res->base.height0);
+   if (x0 >= x1 || y0 >= y1)
+      return;
+
+   clipped = (struct pipe_box){ .x = x0, .y = y0, .width = x1 - x0, .height = y1 - y0, .depth = 1 };
+   row = util_format_get_stride(res->base.format, clipped.width);
+   first = res->shm_offset + (uint64_t)clipped.y * res->shm_stride +
+           util_format_get_stride(res->base.format, clipped.x);
+   data = malloc(row * clipped.height);
+   if (!data) {
+      virgl_error("%s: no memory for %"PRIu64" bytes\n", __func__, row * clipped.height);
+      return;
+   }
+
+   iov.iov_base = data;
+   iov.iov_len = row * clipped.height;
+   info.level = 0;
+   info.stride = row;
+   info.box = &clipped;
+   info.synchronized = true;
+
+   if (transfer_mode == VIRGL_TRANSFER_TO_HOST) {
+      for (int y = 0; y < clipped.height; y++)
+         memcpy(data + y * row, (char *)res->shm_map + first + y * res->shm_stride, row);
+      ret = vrend_renderer_transfer_write_iov(ctx, res, &iov, 1, &info);
+   } else {
+      ret = vrend_renderer_transfer_send_iov(ctx, res, &iov, 1, &info);
+      if (!ret) {
+         for (int y = 0; y < clipped.height; y++)
+            memcpy((char *)res->shm_map + first + y * res->shm_stride, data + y * row, row);
+      }
+   }
+   if (ret)
+      virgl_error("%s: the blob's %s failed: %d\n", __func__,
+                  transfer_mode == VIRGL_TRANSFER_TO_HOST ? "upload" : "readback", ret);
+   free(data);
+}
+
+static void vrend_resource_shm_fetch(struct vrend_context *ctx,
+                                     struct vrend_resource *res,
+                                     uint32_t level,
+                                     const struct pipe_box *box)
+{
+   vrend_resource_shm_transfer(ctx, res, level, box, VIRGL_TRANSFER_TO_HOST);
+}
+
+static void vrend_resource_shm_store(struct vrend_context *ctx,
+                                     struct vrend_resource *res,
+                                     uint32_t level,
+                                     const struct pipe_box *box)
+{
+   vrend_resource_shm_transfer(ctx, res, level, box, VIRGL_TRANSFER_FROM_HOST);
+}
+
+static void vrend_resource_copy_region(struct vrend_context *ctx,
+                                       struct vrend_resource *src_res, uint32_t src_level,
+                                       const struct pipe_box *src_box,
+                                       struct vrend_resource *dst_res, uint32_t dst_level,
+                                       uint32_t dstx, uint32_t dsty, uint32_t dstz);
+
 void vrend_renderer_resource_copy_region(struct vrend_context *ctx,
                                          uint32_t dst_handle, uint32_t dst_level,
                                          uint32_t dstx, uint32_t dsty, uint32_t dstz,
@@ -11027,9 +11122,7 @@ void vrend_renderer_resource_copy_region(struct vrend_context *ctx,
                                          const struct pipe_box *src_box)
 {
    struct vrend_resource *src_res, *dst_res;
-   GLbitfield glmask = 0;
-   GLint sy1, sy2, dy1, dy2;
-   unsigned int comp_flags;
+   struct pipe_box dst_box;
 
    if (ctx->in_error)
       return;
@@ -11065,6 +11158,25 @@ void vrend_renderer_resource_copy_region(struct vrend_context *ctx,
                                    src_level,
                                    util_format_name(dst_res->base.format), dst_res->base.nr_samples,
                                    dstx, dsty, dstz);
+
+   dst_box = *src_box;
+   dst_box.x = dstx;
+   dst_box.y = dsty;
+   dst_box.z = dstz;
+   vrend_resource_shm_fetch(ctx, src_res, src_level, src_box);
+   vrend_resource_copy_region(ctx, src_res, src_level, src_box, dst_res, dst_level, dstx, dsty, dstz);
+   vrend_resource_shm_store(ctx, dst_res, dst_level, &dst_box);
+}
+
+static void vrend_resource_copy_region(struct vrend_context *ctx,
+                                       struct vrend_resource *src_res, uint32_t src_level,
+                                       const struct pipe_box *src_box,
+                                       struct vrend_resource *dst_res, uint32_t dst_level,
+                                       uint32_t dstx, uint32_t dsty, uint32_t dstz)
+{
+   GLbitfield glmask = 0;
+   GLint sy1, sy2, dy1, dy2;
+   unsigned int comp_flags;
 
    if (src_res->base.target == PIPE_BUFFER && dst_res->base.target == PIPE_BUFFER) {
       /* do a buffer copy */
@@ -11644,6 +11756,8 @@ void vrend_renderer_blit(struct vrend_context *ctx,
    if (dst_res->egl_image)
       comp_flags ^= VREND_COPY_COMPAT_FLAG_ONE_IS_EGL_IMAGE;
 
+   vrend_resource_shm_fetch(ctx, src_res, info->src.level, &info->src.box);
+
    /* resources that don't support texture views but require colorspace conversion
     * must have it applied manually in a shader, i.e. require following the
     * vrend_renderer_blit_int() path. */
@@ -11685,6 +11799,8 @@ void vrend_renderer_blit(struct vrend_context *ctx,
       VREND_DEBUG(dbg_blit, ctx, "  Use blit_int\n");
       vrend_renderer_blit_int(ctx, src_res, dst_res, info);
    }
+
+   vrend_resource_shm_store(ctx, dst_res, info->dst.level, &info->dst.box);
 
    if (info->render_condition_enable == false)
       vrend_pause_render_condition(ctx, false);
@@ -13904,6 +14020,80 @@ struct pipe_resource *vrend_get_blob_pipe(struct vrend_context *ctx, uint64_t bl
    return NULL;
 }
 
+/* A blob of shm memory, as Venus allocates it on a host without dma-buf,
+ * becomes a texture whose one linear plane lies inside the blob. The texture
+ * follows the memory around copies and blits, see vrend_resource_shm_fetch.
+ */
+static int
+vrend_resource_create_from_shm(struct virgl_resource *res,
+                               const struct vrend_renderer_resource_create_args *create_args,
+                               const struct vrend_renderer_resource_set_type_args *args,
+                               struct vrend_resource **out)
+{
+#ifdef WIN32
+   (void)res;
+   (void)create_args;
+   (void)args;
+   (void)out;
+   return EINVAL;
+#else
+   struct vrend_resource *gr;
+   uint64_t row, end;
+   void *map;
+   int fd = -1;
+   int ret;
+
+   if (args->plane_count != 1 ||
+       (args->modifier != DRM_FORMAT_MOD_LINEAR && args->modifier != DRM_FORMAT_MOD_INVALID))
+      return EINVAL;
+
+   if (args->format == VIRGL_FORMAT_NONE || args->format >= VIRGL_FORMAT_MAX ||
+       util_format_is_compressed(args->format) || util_format_is_depth_or_stencil(args->format) ||
+       !args->width || !args->height)
+      return EINVAL;
+
+   /* It bounds the size by the largest texture, which keeps the plane's end below from overflowing. */
+   gr = vrend_resource_create(create_args);
+   if (!gr)
+      return EINVAL;
+
+   row = util_format_get_stride(args->format, args->width);
+   end = args->plane_offsets[0] + (uint64_t)args->plane_strides[0] * (args->height - 1) + row;
+   if (!row || args->plane_strides[0] < row || end > res->map_size) {
+      FREE(gr);
+      return EINVAL;
+   }
+
+   if (virgl_resource_export_fd(res, &fd) != VIRGL_RESOURCE_FD_SHM) {
+      if (fd >= 0)
+         close(fd);
+      FREE(gr);
+      return EINVAL;
+   }
+
+   map = mmap(NULL, res->map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+   close(fd);
+   if (map == MAP_FAILED) {
+      FREE(gr);
+      return ENOMEM;
+   }
+
+   ret = vrend_resource_alloc_texture(gr, gr->base.format, NULL);
+   if (ret) {
+      munmap(map, res->map_size);
+      FREE(gr);
+      return ret;
+   }
+
+   gr->shm_map = map;
+   gr->shm_map_size = res->map_size;
+   gr->shm_offset = args->plane_offsets[0];
+   gr->shm_stride = args->plane_strides[0];
+   *out = gr;
+   return 0;
+#endif
+}
+
 int
 vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
                                       uint32_t res_id,
@@ -13951,6 +14141,16 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
          .flags = 0,
       };
       struct vrend_resource *gr;
+
+      if (res->fd_type == VIRGL_RESOURCE_FD_SHM) {
+         int ret = vrend_resource_create_from_shm(res, &create_args, args, &gr);
+         if (ret)
+            return ret;
+
+         res->pipe_resource = &gr->base;
+         vrend_ctx_resource_insert(ctx->res_hash, res->res_id, gr);
+         return 0;
+      }
 
       if (res->fd_type != VIRGL_RESOURCE_FD_DMABUF)
          return EINVAL;
