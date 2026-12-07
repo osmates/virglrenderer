@@ -112,6 +112,30 @@ venus_codegen = custom_target(
    command : [prog_python, '@INPUT0@', '-o', '@OUTDIR@', '@INPUT1@'],
 )
 
+neptune_sources = [
+   'neptune/npt_common.c',
+   'neptune/npt_context.c',
+   'neptune/npt_cs.c',
+   'neptune/npt_feedback.c',
+   'neptune/npt_event.c',
+   'neptune/npt_heap12.c',
+   'neptune/npt_library.c',
+   'neptune/npt_profile.c',
+   'neptune/npt_overrides_d3d11_fence.c',
+   'neptune/npt_overrides_d3d11_query.c',
+   'neptune/npt_queue.c',
+   'neptune/npt_renderer.c',
+   'neptune/npt_resource.c',
+   'neptune/npt_shared.c',
+   'neptune/npt_ring.c',
+   'neptune/npt_dispatch.c',
+   'neptune/npt_overrides_toplevel.c',
+   'neptune/npt_overrides_shared_handle.c',
+   'neptune/npt_overrides_d3d12_device.c',
+   'neptune/npt_overrides_d3d12_pipeline.c',
+   'neptune/npt_overrides_d3d12_fence.c',
+]
+
 drm_sources = [
    'drm/drm_context.c',
    'drm/drm_fence.c',
@@ -232,6 +256,18 @@ if with_venus
    virgl_depends += [venus_dep]
 endif
 
+if with_neptune
+   virgl_sources += neptune_sources
+   if host_machine.system() == 'linux'
+      virgl_sources += 'neptune/npt_hostmem.c'
+   endif
+   # The renderer takes directx-native's shared-resource descriptors and
+   # embedder API, headers only: it runs none of its code.
+   virgl_depends += [dependency('directx-native-headers',
+      fallback : ['directx-native', 'directx_native_headers_dep'],
+      default_options : ['tests=false'])]
+endif
+
 if with_drm_renderers
    virgl_sources += drm_sources
 endif
@@ -273,7 +309,7 @@ endif
 libvirgl = static_library(
    'virgl',
    virgl_sources,
-   include_directories: [inc_gallium, inc_configuration, 'venus', 'drm'],
+   include_directories: [inc_gallium, inc_configuration, 'venus', 'drm', 'neptune'],
    dependencies : [virgl_depends, drm_uapi_dep],
    objc_args : ['-fno-objc-arc'],
 )
@@ -281,7 +317,7 @@ libvirgl = static_library(
 libvirgl_inc = [
    inc_gallium,
    inc_configuration,
-   include_directories(['.', 'venus', 'drm'])
+   include_directories(['.', 'venus', 'drm', 'neptune'])
 ]
 
 libvirgl_dep = declare_dependency(
