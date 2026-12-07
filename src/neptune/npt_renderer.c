@@ -45,7 +45,11 @@ npt_capset_probe_d3d12(void)
    if (override >= 0)
       return override != 0;
 
-#ifdef HAVE_DLFCN_H
+#if defined(__APPLE__) && defined(__aarch64__)
+   /* The arm64 slice's backend is DXMT, which has no D3D12, and the
+    * process filling the capset must not load it to find that out. */
+   return false;
+#elif defined(HAVE_DLFCN_H)
    const char *path = getenv(NPT_D3D12_LIBRARY_ENV);
    if (!path)
       path = NPT_D3D12_LIBRARY_DEFAULT;
@@ -81,6 +85,11 @@ static uint32_t
 npt_capset_backend_caps(void)
 {
    const char *backend = getenv("NPT_BACKEND");
+#if defined(__APPLE__) && defined(__aarch64__)
+   /* A render worker that runs the arm64 slice loads DXMT whatever
+    * NPT_BACKEND says, as only a universal server can pick its slice. */
+   backend = "dxmt";
+#endif
    if (backend && !strcmp(backend, "dxmt")) {
       /* Not EXTENDED_RESOURCE_SHARING: DXMT reports the cap but fails
        * every SHARED_NTHANDLE texture create, so advertising it would
