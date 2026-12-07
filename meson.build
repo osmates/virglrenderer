@@ -375,7 +375,7 @@ if with_check_gl_errors and with_vrend
 endif
 
 with_venus = get_option('venus')
-with_neptune = get_option('neptune')
+with_neptune = get_option('direct3d')
 with_render_server = ''
 if with_venus or with_neptune
    with_render_server = get_option('render-server-mode')
