@@ -39,6 +39,7 @@ enum render_context_op {
    RENDER_CONTEXT_OP_DESTROY_RESOURCE,
    RENDER_CONTEXT_OP_SUBMIT_CMD,
    RENDER_CONTEXT_OP_SUBMIT_FENCE,
+   RENDER_CONTEXT_OP_ATTACH_FENCE_SOCKET,
 
    RENDER_CONTEXT_OP_COUNT,
 };
@@ -77,6 +78,9 @@ struct render_client_op_reset_request {
 struct render_client_op_create_context_request {
    struct render_client_op_header header;
    uint32_t ctx_id;
+   /* the context's capset, so the server can pick the worker's backend
+    * before the worker is spawned */
+   uint32_t capset_id;
    char ctx_name[32];
 };
 
@@ -151,6 +155,9 @@ struct render_context_op_create_resource_reply {
    /* vulkan_info is set if the fd_type is VIRGL_RESOURCE_FD_OPAQUE */
    struct virgl_resource_vulkan_info vulkan_info;
    bool has_ahb;
+   /* enum virgl_formats the exporting context created the texture with,
+    * or 0 if unknown */
+   uint32_t export_format;
    /* followed by 1 AHB handle if has_ahb, or 1 fd if not VIRGL_RESOURCE_FD_INVALID */
 };
 
@@ -210,6 +217,24 @@ struct render_context_op_submit_fence_request {
    uint32_t seqno;
 };
 
+/* Attach a side channel dedicated to fence submission.
+ *
+ * One fd follows via SCM_RIGHTS: a SOCK_STREAM socket whose payload is a
+ * stream of fixed-size render_context_op_submit_fence_request records.  A
+ * dedicated server thread reads and registers them immediately, so a fence
+ * never queues behind the dispatch thread's in-flight submits (whose
+ * processing can take milliseconds, or park outright in a ring wait).
+ *
+ * Only fences whose retirement is arrival-order-tolerant may travel this
+ * channel.  For Neptune those are the event-ring fences (upper half of the
+ * timeline range): the host pairs them with ARM commands and explicitly
+ * parks whichever side arrives first.  Low rings retire in dispatch order
+ * ("everything before me was consumed") and must stay on the main socket.
+ */
+struct render_context_op_attach_fence_socket_request {
+   struct render_context_op_header header;
+};
+
 union render_context_op_request {
    struct render_context_op_header header;
    struct render_context_op_nop_request nop;
@@ -219,6 +244,7 @@ union render_context_op_request {
    struct render_context_op_destroy_resource_request destroy_resource;
    struct render_context_op_submit_cmd_request submit_cmd;
    struct render_context_op_submit_fence_request submit_fence;
+   struct render_context_op_attach_fence_socket_request attach_fence_socket;
 };
 
 #ifdef __APPLE__
