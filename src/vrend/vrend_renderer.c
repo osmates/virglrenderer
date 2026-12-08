@@ -1372,6 +1372,17 @@ static void init_features(int gl_ver, int gles_ver)
    }
 }
 
+/* EXT_disjoint_timer_query may count either query in zero bits, as ANGLE on
+ * Metal counts timestamps, and the guest waits for a result until it comes. */
+static bool vrend_host_counts_time(void)
+{
+   GLint elapsed = 0, timestamp = 0;
+
+   glGetQueryiv(GL_TIME_ELAPSED, GL_QUERY_COUNTER_BITS, &elapsed);
+   glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &timestamp);
+   return elapsed > 0 && timestamp > 0;
+}
+
 struct vrend_multisample_funcs vrend_multisample;
 
 static void init_multisample_funcs(int gles_ver)
@@ -7945,6 +7956,9 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
       clear_feature(feat_srgb_write_control) ;
 
    init_multisample_funcs(gles ? gl_ver : 0);
+
+   if (has_feature(feat_timer_query) && !vrend_host_counts_time())
+      clear_feature(feat_timer_query);
 
    glGetIntegerv(GL_MAX_DRAW_BUFFERS, (GLint *) &vrend_state.max_draw_buffers);
 
