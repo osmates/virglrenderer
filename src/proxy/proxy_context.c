@@ -633,9 +633,10 @@ proxy_context_attach_resource(struct virgl_context *base, struct virgl_resource 
    uint64_t res_size = res->map_size;
    bool close_res_fd = false;
    if (res_fd_type == VIRGL_RESOURCE_FD_INVALID) {
-      /* importable pipe resouce can only export as dma-buf */
+      /* importable pipe resouce can only export as dma-buf, or as shm where
+       * vrend keeps shareable textures in shm */
       res_fd_type = virgl_resource_export_fd(res, &res_fd);
-      if (res_fd_type != VIRGL_RESOURCE_FD_DMABUF) {
+      if (res_fd_type != VIRGL_RESOURCE_FD_DMABUF && res_fd_type != VIRGL_RESOURCE_FD_SHM) {
          /* close fd for unexpected fd type from succeeded export */
          if (res_fd_type != VIRGL_RESOURCE_FD_INVALID)
             close(res_fd);
@@ -647,7 +648,12 @@ proxy_context_attach_resource(struct virgl_context *base, struct virgl_resource 
        * - pipe resource created by vrend has a zero map_size
        * - blob resource created by vrend can have non-zero fake map_size
        */
-      res_size = lseek(res_fd, 0, SEEK_END);
+      if (res_fd_type == VIRGL_RESOURCE_FD_SHM) {
+         struct stat st;
+         res_size = fstat(res_fd, &st) ? 0 : (uint64_t)st.st_size;
+      } else {
+         res_size = lseek(res_fd, 0, SEEK_END);
+      }
 
       close_res_fd = true;
    }
