@@ -9,6 +9,16 @@
 #include "vkr_physical_device.h"
 
 static void
+vkr_buffer_fix_external_info(const struct vkr_device *dev, const VkBufferCreateInfo *info)
+{
+   VkExternalMemoryBufferCreateInfo *external_info =
+      vkr_find_struct(info->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
+   if (external_info)
+      external_info->handleTypes = vkr_physical_device_host_handle_types(
+         dev->physical_device, external_info->handleTypes);
+}
+
+static void
 vkr_dispatch_vkCreateBuffer(struct vn_dispatch_context *dispatch,
                             struct vn_command_vkCreateBuffer *args)
 {
@@ -37,6 +47,7 @@ vkr_dispatch_vkCreateBuffer(struct vn_dispatch_context *dispatch,
     * vkr_physical_device_init_memory_properties as well.
     */
 
+   vkr_buffer_fix_external_info(vkr_device_from_handle(args->device), args->pCreateInfo);
    vkr_buffer_create_and_add(dispatch->data, args);
 }
 
@@ -144,6 +155,7 @@ vkr_dispatch_vkGetDeviceBufferMemoryRequirements(
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vn_device_proc_table *vk = &dev->proc_table;
 
+   vkr_buffer_fix_external_info(dev, args->pInfo->pCreateInfo);
    vn_replace_vkGetDeviceBufferMemoryRequirements_args_handle(args);
    vk->GetDeviceBufferMemoryRequirements(args->device, args->pInfo,
                                          args->pMemoryRequirements);
