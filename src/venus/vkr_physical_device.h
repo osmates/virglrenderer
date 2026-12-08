@@ -29,6 +29,7 @@ struct vkr_physical_device {
    bool KHR_external_semaphore_fd;
 
    bool EXT_external_memory_host;
+   bool EXT_image_drm_format_modifier;
 
    VkPhysicalDeviceMemoryProperties memory_properties;
    bool mem_type_spoof;
@@ -54,6 +55,52 @@ vkr_context_init_physical_device_dispatch(struct vkr_context *ctx);
 void
 vkr_physical_device_destroy(struct vkr_context *ctx,
                             struct vkr_physical_device *physical_dev);
+
+/* With VKR_RENDERER_SHM_IMAGES, on a host that shares memory as shm imported
+ * as host memory: the guest learns of external memory as dma-buf, which here
+ * means a resource of shm, and of the linear DRM format modifier, which lays
+ * out an image in it. Without it the guest gets neither, as before.
+ */
+static inline bool
+vkr_physical_device_offers_shm_images(const struct vkr_physical_device *physical_dev)
+{
+#ifdef __APPLE__
+   return vkr_shm_images && physical_dev->EXT_external_memory_host &&
+          physical_dev->EXT_image_drm_format_modifier &&
+          !physical_dev->EXT_external_memory_dma_buf;
+#else
+   (void)physical_dev;
+   return false;
+#endif
+}
+
+/* The handle types the driver takes for those the guest names. */
+static inline VkExternalMemoryHandleTypeFlags
+vkr_physical_device_host_handle_types(const struct vkr_physical_device *physical_dev,
+                                      VkExternalMemoryHandleTypeFlags types)
+{
+   if ((types & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) &&
+       vkr_physical_device_offers_shm_images(physical_dev)) {
+      types &= ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+      types |= VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+   }
+   return types;
+}
+
+/* What the guest may do with dma-buf memory, from what the driver does with
+ * host memory: vkr exports any memory it allocates for export as shm, and an
+ * import of shm exports nothing again.
+ */
+static inline void
+vkr_physical_device_shm_memory_properties(VkExternalMemoryProperties *props)
+{
+   if (props->externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)
+      props->externalMemoryFeatures |= VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+   else
+      props->externalMemoryFeatures = 0;
+   props->exportFromImportedHandleTypes = 0;
+   props->compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+}
 
 static inline void
 vkr_physical_device_mem_type_spoof(const struct vkr_physical_device *physical_dev,

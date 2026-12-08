@@ -183,6 +183,8 @@ struct vkr_region {
 
 extern uint32_t vkr_debug_flags;
 extern uint32_t vkr_heap_memory_percent;
+/* VKR_RENDERER_SHM_IMAGES, see vkr_physical_device_offers_shm_images */
+extern bool vkr_shm_images;
 
 void
 vkr_debug_init(void);

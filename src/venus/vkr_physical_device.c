@@ -340,6 +340,8 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
          physical_dev->KHR_external_fence_fd = true;
       else if (!strcmp(props->extensionName, "VK_EXT_external_memory_host"))
          physical_dev->EXT_external_memory_host = true;
+      else if (!strcmp(props->extensionName, "VK_EXT_image_drm_format_modifier"))
+         physical_dev->EXT_image_drm_format_modifier = true;
       else if (!strcmp(props->extensionName, "VK_KHR_portability_subset"))
          physical_dev->KHR_portability_subset = true;
 
@@ -396,6 +398,35 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
          advertised_count++;
       } else {
          vkr_log("failed to inject VK_KHR_external_memory_fd");
+      }
+   }
+
+   /* The modifier lays out images the guest shares; without shm images it
+    * shares none.
+    */
+   const bool shm_images = vkr_physical_device_offers_shm_images(physical_dev);
+   if (physical_dev->EXT_image_drm_format_modifier && !shm_images &&
+       !physical_dev->EXT_external_memory_dma_buf) {
+      uint32_t kept = 0;
+      for (uint32_t i = 0; i < advertised_count; i++) {
+         if (strcmp(exts[i].extensionName, VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME))
+            exts[kept++] = exts[i];
+      }
+      advertised_count = kept;
+   }
+
+   if (shm_images) {
+      VkExtensionProperties *new_exts =
+         realloc(exts, sizeof(*exts) * (advertised_count + 1));
+      if (new_exts) {
+         exts = new_exts;
+         strcpy(new_exts[advertised_count].extensionName,
+                VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+         new_exts[advertised_count].specVersion =
+            vkr_extension_get_spec_version(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+         advertised_count++;
+      } else {
+         vkr_log("failed to add VK_EXT_external_memory_dma_buf");
       }
    }
 
@@ -810,9 +841,28 @@ vkr_dispatch_vkGetPhysicalDeviceImageFormatProperties2(
       vkr_physical_device_from_handle(args->physicalDevice);
    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
 
+   VkPhysicalDeviceExternalImageFormatInfo *external_info =
+      vkr_find_struct(args->pImageFormatInfo->pNext,
+                      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
+   const bool shm = external_info &&
+                    external_info->handleType ==
+                       VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT &&
+                    vkr_physical_device_offers_shm_images(physical_dev);
+   if (shm)
+      external_info->handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+
    vn_replace_vkGetPhysicalDeviceImageFormatProperties2_args_handle(args);
    args->ret = vk->GetPhysicalDeviceImageFormatProperties2(
       args->physicalDevice, args->pImageFormatInfo, args->pImageFormatProperties);
+
+   if (shm && args->ret == VK_SUCCESS) {
+      VkExternalImageFormatProperties *external_props =
+         vkr_find_struct(args->pImageFormatProperties->pNext,
+                         VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES);
+      if (external_props)
+         vkr_physical_device_shm_memory_properties(
+            &external_props->externalMemoryProperties);
+   }
 }
 
 static void
@@ -838,9 +888,21 @@ vkr_dispatch_vkGetPhysicalDeviceExternalBufferProperties(
       vkr_physical_device_from_handle(args->physicalDevice);
    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
 
+   VkPhysicalDeviceExternalBufferInfo *info =
+      (VkPhysicalDeviceExternalBufferInfo *)args->pExternalBufferInfo;
+   const bool shm =
+      info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT &&
+      vkr_physical_device_offers_shm_images(physical_dev);
+   if (shm)
+      info->handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+
    vn_replace_vkGetPhysicalDeviceExternalBufferProperties_args_handle(args);
    vk->GetPhysicalDeviceExternalBufferProperties(
       args->physicalDevice, args->pExternalBufferInfo, args->pExternalBufferProperties);
+
+   if (shm)
+      vkr_physical_device_shm_memory_properties(
+         &args->pExternalBufferProperties->externalMemoryProperties);
 }
 
 static void

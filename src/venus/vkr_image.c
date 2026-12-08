@@ -9,6 +9,16 @@
 #include "vkr_physical_device.h"
 
 static void
+vkr_image_fix_external_info(const struct vkr_device *dev, const VkImageCreateInfo *info)
+{
+   VkExternalMemoryImageCreateInfo *external_info =
+      vkr_find_struct(info->pNext, VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+   if (external_info)
+      external_info->handleTypes = vkr_physical_device_host_handle_types(
+         dev->physical_device, external_info->handleTypes);
+}
+
+static void
 vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
                            struct vn_command_vkCreateImage *args)
 {
@@ -31,6 +41,7 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
     * situation because the app does not consider the memory external.
     */
 
+   vkr_image_fix_external_info(vkr_device_from_handle(args->device), args->pCreateInfo);
    vkr_image_create_and_add(dispatch->data, args);
 }
 
@@ -224,6 +235,7 @@ vkr_dispatch_vkGetDeviceImageMemoryRequirements(
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vn_device_proc_table *vk = &dev->proc_table;
 
+   vkr_image_fix_external_info(dev, args->pInfo->pCreateInfo);
    vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
    vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
                                         args->pMemoryRequirements);

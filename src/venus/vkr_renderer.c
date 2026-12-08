@@ -75,6 +75,7 @@ vkr_renderer_init(uint32_t flags, const struct vkr_renderer_callbacks *cbs)
 
    vkr_state.cbs = cbs;
    list_inithead(&vkr_state.contexts);
+   vkr_shm_images = flags & VKR_RENDERER_SHM_IMAGES;
 
    return true;
 }

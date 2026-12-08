@@ -202,8 +202,9 @@ render_state_init(uint32_t init_flags)
 #ifdef ENABLE_VENUS
       if (want_venus) {
          /* always use sync thread and async fence cb for low latency */
-         static const uint32_t vkr_flags =
-            VKR_RENDERER_THREAD_SYNC | VKR_RENDERER_ASYNC_FENCE_CB;
+         const uint32_t vkr_flags =
+            VKR_RENDERER_THREAD_SYNC | VKR_RENDERER_ASYNC_FENCE_CB |
+            (init_flags & VIRGL_RENDERER_SHM_IMAGES ? VKR_RENDERER_SHM_IMAGES : 0);
          if (!vkr_renderer_init(vkr_flags, &render_state_vkr_cbs))
             return false;
       }

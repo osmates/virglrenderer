@@ -148,6 +148,13 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
          const char *name = args->pCreateInfo->ppEnabledExtensionNames[i];
          if (!strcmp(name, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
             has_external_memory_host = true;
+         /* advertised for shm the driver imports as host memory, see
+          * vkr_physical_device_init_extensions */
+         if ((!strcmp(name, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
+              !physical_dev->KHR_external_memory_fd) ||
+             (!strcmp(name, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) &&
+              !physical_dev->EXT_external_memory_dma_buf))
+            continue;
          exts[ext_count++] = name;
       }
 
