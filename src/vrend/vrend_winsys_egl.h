@@ -103,4 +103,11 @@ EGLImageKHR virgl_egl_win32_image_from_d3d11_texture2d(struct virgl_egl *egl, ID
 
 int virgl_egl_open_drm_fd(struct virgl_egl *egl);
 
+#ifdef __APPLE__
+/* The id<MTLDevice> ANGLE draws with, unretained. */
+void *virgl_egl_metal_device(struct virgl_egl *egl);
+EGLImageKHR virgl_egl_image_from_metal_texture(struct virgl_egl *egl, void *texture);
+void virgl_egl_metal_image_destroy(struct virgl_egl *egl, EGLImageKHR image);
+#endif
+
 #endif
