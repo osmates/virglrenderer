@@ -1579,6 +1579,64 @@ START_TEST(virgl_test_query)
 }
 END_TEST
 
+static bool host_offers_timer_queries(void)
+{
+   uint32_t max_ver, max_size;
+   struct virgl_caps_v2 *caps;
+   bool offers;
+
+   virgl_renderer_get_cap_set(2, &max_ver, &max_size);
+   caps = calloc(1, max_size);
+   virgl_renderer_fill_caps(2, max_ver, caps);
+   offers = caps->v1.bset.timer_query;
+   free(caps);
+   return offers;
+}
+
+/* A host that offers timer queries writes a timestamp query's result, which
+ * Mesa's virgl driver waits for until it comes. */
+START_TEST(virgl_test_timestamp_query_result)
+{
+   struct virgl_context ctx;
+   struct virgl_resource res = {0};
+   volatile struct virgl_host_query_state *state;
+   int ret;
+
+   ret = testvirgl_init_ctx_cmdbuf(&ctx, context_flags);
+   ck_assert_int_eq(ret, 0);
+   if (!host_offers_timer_queries()) {
+      testvirgl_fini_ctx_cmdbuf(&ctx);
+      return;
+   }
+
+   ret = testvirgl_create_backed_simple_buffer(&res, 1, sizeof(*state), VIRGL_BIND_CUSTOM);
+   ck_assert_int_eq(ret, 0);
+   virgl_renderer_ctx_attach_resource(ctx.ctx_id, res.handle);
+   state = res.iovs[0].iov_base;
+   state->query_state = VIRGL_QUERY_STATE_WAIT_HOST;
+
+   virgl_encoder_create_query(&ctx, 1, PIPE_QUERY_TIMESTAMP, &res, 0);
+   virgl_encoder_end_query(&ctx, 1);
+   virgl_encoder_get_query_result(&ctx, 1, 0);
+   ret = testvirgl_ctx_send_cmdbuf(&ctx);
+   ck_assert_int_eq(ret, 0);
+
+   /* vrend looks at waiting queries as fences retire. */
+   for (uint32_t fence = 1; fence <= 1000 && state->query_state != VIRGL_QUERY_STATE_DONE; fence++) {
+      ret = virgl_renderer_create_fence(fence, 0);
+      ck_assert_int_eq(ret, 0);
+      virgl_renderer_poll();
+      usleep(1000);
+   }
+   ck_assert_int_eq(state->query_state, VIRGL_QUERY_STATE_DONE);
+   ck_assert_int_eq(state->result_size, 8);
+
+   virgl_renderer_ctx_detach_resource(ctx.ctx_id, res.handle);
+   testvirgl_destroy_backed_res(&res);
+   testvirgl_fini_ctx_cmdbuf(&ctx);
+}
+END_TEST
+
 static void test_vertex_elements(int ve_num, int expected_error)
 {
    struct virgl_context ctx;
@@ -2005,6 +2063,7 @@ static Suite *virgl_init_suite(void)
   tcase_add_test(tc_core, virgl_test_bind_images_shader_pass);
   tcase_add_test(tc_core, virgl_test_bind_images_shader_fail_layers);
   tcase_add_test(tc_core, virgl_test_query);
+  tcase_add_test(tc_core, virgl_test_timestamp_query_result);
 
   suite_add_tcase(s, tc_core);
   return s;
