@@ -174,6 +174,12 @@ struct virgl_renderer_callbacks {
 /* The same flag, named by what it renders. */
 #define VIRGL_RENDERER_D3D           VIRGL_RENDERER_NEPTUNE
 
+/* Share images between virgl and Venus contexts in shm, on a host without
+ * dma-buf: shareable virgl textures are linear and export as shm, and Venus
+ * offers the guest external memory and the linear DRM format modifier.
+ */
+#define VIRGL_RENDERER_SHM_IMAGES    (1 << 16)
+
 VIRGL_EXPORT int virgl_renderer_init(void *cookie, int flags, struct virgl_renderer_callbacks *cb);
 
 #define VIRGL_RENDERER_LIMITS_VERSION 1

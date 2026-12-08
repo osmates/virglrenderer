@@ -1134,6 +1134,8 @@ int virgl_renderer_init(void *cookie, int flags, struct virgl_renderer_callbacks
          renderer_flags |= VREND_USE_GLES;
       if (flags & VIRGL_RENDERER_VENUS)
          renderer_flags |= VREND_USE_GBM_LAYOUT;
+      if (flags & VIRGL_RENDERER_SHM_IMAGES)
+         renderer_flags |= VREND_USE_SHM_IMAGES;
 
       ret = vrend_renderer_init(&vrend_cbs, renderer_flags);
       if (ret) {

@@ -126,6 +126,14 @@ struct vrend_resource {
    uint64_t shm_map_size;
    uint64_t shm_offset;
    uint32_t shm_stride;
+
+   /* A shareable texture in shm of its own, with VREND_USE_SHM_IMAGES: its
+    * EGL image is a linear Metal texture over the memory, which Venus imports
+    * too. shm_image_size is 0 for any other resource.
+    */
+   int shm_image_fd;
+   uint32_t shm_image_stride;
+   uint64_t shm_image_size;
 };
 
 #define VIRGL_TEXTURE_NEED_SWIZZLE        (1 << 0)
@@ -211,6 +219,7 @@ struct vrend_if_cbs {
 #define VREND_USE_COMPAT_CONTEXT (1 << 5)
 #define VREND_USE_GLES (1 << 6)
 #define VREND_USE_GBM_LAYOUT (1 << 7)
+#define VREND_USE_SHM_IMAGES (1 << 8)
 
 bool vrend_check_no_error(struct vrend_context *ctx);
 

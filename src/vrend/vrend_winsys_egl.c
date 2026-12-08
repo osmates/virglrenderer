@@ -547,6 +547,49 @@ virgl_egl_win32_image_from_d3d11_texture2d(struct virgl_egl *egl, ID3D11Texture2
 }
 #endif
 
+#ifdef __APPLE__
+#ifndef EGL_METAL_DEVICE_ANGLE
+#define EGL_METAL_DEVICE_ANGLE 0x34A6
+#endif
+#ifndef EGL_METAL_TEXTURE_ANGLE
+#define EGL_METAL_TEXTURE_ANGLE 0x34A7
+#endif
+
+void *virgl_egl_metal_device(struct virgl_egl *egl)
+{
+   EGLAttrib device = 0, metal = 0;
+
+   if (!egl || !has_bits(egl->extension_bits, EGL_EXT_DEVICE_QUERY))
+      return NULL;
+
+   if (!egl->funcs.eglQueryDisplayAttrib(egl->egl_display, EGL_DEVICE_EXT, &device) || !device)
+      return NULL;
+
+   if (!egl->funcs.eglQueryDeviceAttrib((EGLDeviceEXT)device, EGL_METAL_DEVICE_ANGLE, &metal))
+      return NULL;
+
+   return (void *)metal;
+}
+
+EGLImageKHR virgl_egl_image_from_metal_texture(struct virgl_egl *egl, void *texture)
+{
+   const EGLint attribs[] = {
+      EGL_NONE
+   };
+
+   if (!egl)
+      return NULL;
+
+   return eglCreateImageKHR(egl->egl_display, EGL_NO_CONTEXT, EGL_METAL_TEXTURE_ANGLE,
+                            (EGLClientBuffer)texture, attribs);
+}
+
+void virgl_egl_metal_image_destroy(struct virgl_egl *egl, EGLImageKHR image)
+{
+   eglDestroyImageKHR(egl->egl_display, image);
+}
+#endif
+
 static void
 virgl_egl_win32_init(UNUSED struct virgl_egl *egl)
 {

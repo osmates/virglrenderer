@@ -62,6 +62,11 @@
 
 #include "virgl_hw.h"
 #include "virgl_resource.h"
+#ifdef __APPLE__
+#include "util/anon_file.h"
+#include "util/os_file.h"
+#include "vrend_metal.h"
+#endif
 #include "virglrenderer.h"
 #include "virgl_protocol.h"
 #include "virgl_fence.h"
@@ -421,6 +426,7 @@ struct global_renderer_state {
    bool use_egl_fence : 1;
 #endif
    bool d3d_share_texture : 1;
+   bool shm_images : 1;
    bool gbm_layout_feat : 1;
    bool angle_texture_multisample : 1;
 };
@@ -7766,9 +7772,16 @@ static enum virgl_resource_fd_type vrend_pipe_resource_export_fd(UNUSED struct p
                                                                  UNUSED int *fd,
                                                                  UNUSED void *data)
 {
-#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
    struct vrend_resource *res = (struct vrend_resource *)pres;
 
+#ifdef __APPLE__
+   if (res->shm_image_size) {
+      *fd = os_dupfd_cloexec(res->shm_image_fd);
+      return *fd >= 0 ? VIRGL_RESOURCE_FD_SHM : VIRGL_RESOURCE_FD_INVALID;
+   }
+#endif
+
+#if defined(HAVE_EPOXY_EGL_H) && defined(ENABLE_GBM_ALLOCATION)
    if (res->storage_bits & VREND_STORAGE_GBM_BUFFER) {
       assert(res->gbm_bo != NULL);
       int ret = virgl_gbm_export_fd(gbm->device,
@@ -8036,6 +8049,7 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
 #endif
 
    vrend_state.d3d_share_texture = flags & VREND_D3D11_SHARE_TEXTURE;
+   vrend_state.shm_images = flags & VREND_USE_SHM_IMAGES;
 
    vrend_state.gbm_layout_feat = vrend_use_gbm_layout_feature(flags);
 
@@ -8983,6 +8997,85 @@ static void vrend_resource_gbm_init(struct vrend_resource *gr, uint32_t format)
 #endif
 }
 
+/*
+ * With VREND_USE_SHM_IMAGES, a texture the guest may share lies in shm of its
+ * own, in one linear plane, which Venus imports by the resource as host
+ * memory: OpenGL draws it through an EGL image of a Metal texture over the
+ * same memory, so neither side copies.
+ */
+static void vrend_resource_shm_image_init(struct vrend_resource *gr, uint32_t format)
+{
+#if defined(__APPLE__) && defined(HAVE_EPOXY_EGL_H)
+   const uint64_t page_size = getpagesize();
+   void *device, *map, *texture;
+   uint32_t alignment;
+   uint64_t stride, size;
+   EGLImageKHR image;
+   int fd;
+
+   /* A shm blob typed as a texture keeps to the blob's memory. */
+   if (!vrend_state.shm_images || !(gr->base.bind & VIRGL_BIND_SHARED) || gr->egl_image ||
+       gr->shm_map)
+      return;
+
+   if (gr->base.target != PIPE_TEXTURE_2D || gr->base.depth0 != 1 || gr->base.array_size != 1 ||
+       gr->base.last_level != 0 || gr->base.nr_samples > 1)
+      return;
+
+   device = virgl_egl_metal_device(egl);
+   if (!device)
+      return;
+
+   alignment = vrend_metal_linear_alignment(device, format);
+   if (!alignment)
+      return;
+
+   /* Rows of 256 bytes suit the guest's Vulkan driver, whose own Metal takes them alike. */
+   stride = align64(util_format_get_stride(format, gr->base.width0), MAX2(alignment, 256));
+   size = align64(stride * gr->base.height0, page_size);
+   if (stride > UINT32_MAX)
+      return;
+
+   /* macOS keeps a shm name to 31 characters, which the pid and a nonce share. */
+   fd = os_create_anonymous_file(size, "vrend-img");
+   if (fd < 0) {
+      virgl_error("%s: no shm of %" PRIu64 " bytes\n", __func__, size);
+      return;
+   }
+
+   map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+   if (map == MAP_FAILED) {
+      close(fd);
+      return;
+   }
+
+   texture = vrend_metal_texture_over_shm(device, map, size, format, gr->base.width0,
+                                          gr->base.height0, stride);
+   if (!texture) {
+      virgl_error("%s: Metal made no texture of format %u over shm\n", __func__, format);
+      close(fd);
+      return;
+   }
+
+   image = virgl_egl_image_from_metal_texture(egl, texture);
+   vrend_metal_release(texture);
+   if (image == EGL_NO_IMAGE_KHR) {
+      virgl_error("%s: EGL made no image of the texture: 0x%x\n", __func__, eglGetError());
+      close(fd);
+      return;
+   }
+
+   gr->egl_image = image;
+   gr->storage_bits |= VREND_STORAGE_EGL_IMAGE;
+   gr->shm_image_fd = fd;
+   gr->shm_image_stride = stride;
+   gr->shm_image_size = size;
+#else
+   (void)gr;
+   (void)format;
+#endif
+}
+
 static int vrend_resource_alloc_texture(struct vrend_resource *gr,
                                         enum virgl_formats format,
                                         void *image_oes)
@@ -9001,6 +9094,7 @@ static int vrend_resource_alloc_texture(struct vrend_resource *gr,
    if (!image_oes) {
       vrend_resource_d3d_init(gr, format);
       vrend_resource_gbm_init(gr, format);
+      vrend_resource_shm_image_init(gr, format);
       if (gr->gbm_bo && !has_bit(gr->storage_bits, VREND_STORAGE_EGL_IMAGE))
          return 0;
 
@@ -9269,6 +9363,13 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
 #else
    if (res->shm_map)
       munmap(res->shm_map, res->shm_map_size);
+#endif
+#if defined(__APPLE__) && defined(HAVE_EPOXY_EGL_H)
+   /* The Metal buffer under the image unmaps the memory once Metal is done with it. */
+   if (res->shm_image_size) {
+      virgl_egl_metal_image_destroy(egl, res->egl_image);
+      close(res->shm_image_fd);
+   }
 #endif
    free(res);
 }
@@ -14078,6 +14179,10 @@ vrend_resource_create_from_shm(struct virgl_resource *res,
       return ENOMEM;
    }
 
+   gr->shm_map = map;
+   gr->shm_map_size = res->map_size;
+   gr->shm_offset = args->plane_offsets[0];
+   gr->shm_stride = args->plane_strides[0];
    ret = vrend_resource_alloc_texture(gr, gr->base.format, NULL);
    if (ret) {
       munmap(map, res->map_size);
@@ -14085,10 +14190,6 @@ vrend_resource_create_from_shm(struct virgl_resource *res,
       return ret;
    }
 
-   gr->shm_map = map;
-   gr->shm_map_size = res->map_size;
-   gr->shm_offset = args->plane_offsets[0];
-   gr->shm_stride = args->plane_strides[0];
    *out = gr;
    return 0;
 #endif
@@ -14507,11 +14608,54 @@ vrend_renderer_pipe_query_format_modifier(struct vrend_context *ctx, uint32_t re
    return 0;
 }
 #else
+/* Without GBM a texture has a layout to tell only as a shared image, one linear plane in its shm; with
+ * VREND_USE_SHM_IMAGES any other has no plane, as GBM's renderer answers for a texture outside GBM, and without it
+ * the command is refused as before.
+ */
 int
-vrend_renderer_pipe_resource_get_layout(UNUSED struct vrend_context *ctx,
-                                        UNUSED uint32_t out_res_id, UNUSED uint32_t res_id)
+vrend_renderer_pipe_resource_get_layout(struct vrend_context *ctx,
+                                        uint32_t out_res_id, uint32_t res_id)
 {
-   return EINVAL;
+   struct virgl_resource_layout layout = { 0 };
+   struct vrend_resource *out_res, *res;
+
+   if (!vrend_state.shm_images)
+      return EINVAL;
+
+   out_res = vrend_renderer_ctx_res_lookup(ctx, out_res_id);
+   if (!out_res) {
+      vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, out_res_id);
+      return EINVAL;
+   }
+
+   res = vrend_renderer_ctx_res_lookup(ctx, res_id);
+   if (!res) {
+      vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, res_id);
+      return EINVAL;
+   }
+
+   if (res->shm_image_size) {
+      layout.num_planes = 1;
+      layout.modifier = DRM_FORMAT_MOD_LINEAR;
+      layout.planes[0].offset = 0;
+      layout.planes[0].stride = res->shm_image_stride;
+      layout.planes[0].size = res->shm_image_stride * res->base.height0;
+   }
+
+   if (out_res->iov) {
+      if (virgl_write_to_iovec(out_res->iov, out_res->num_iovs, 0,
+                               (const void *) &layout, sizeof(layout)) != sizeof(layout)) {
+         vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, out_res_id);
+         return EINVAL;
+      }
+   } else if (out_res->ptr && out_res->base.width0 >= sizeof(layout)) {
+      *((struct virgl_resource_layout *) out_res->ptr) = layout;
+   } else {
+      vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, out_res_id);
+      return EINVAL;
+   }
+
+   return 0;
 }
 
 int

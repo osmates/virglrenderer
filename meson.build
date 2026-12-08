@@ -385,7 +385,7 @@ if with_render_server_worker == 'auto'
    with_render_server_worker = with_render_server
 endif
 render_server_install_dir = get_option('prefix') / get_option('libexecdir')
-if with_venus and with_host_darwin
+if with_host_darwin and (with_venus or (with_vrend and have_egl))
    add_languages('objc', required: true)
    objcc = meson.get_compiler('objc')
    add_project_arguments(objcc.get_supported_arguments(warnings), language : 'objc')

@@ -61,6 +61,10 @@ vrend_winsys_egl_sources = [
    'vrend/vrend_winsys_egl.c',
 ]
 
+vrend_metal_sources = [
+   'vrend/vrend_metal.m',
+]
+
 vrend_winsys_glx_sources = [
    'vrend/vrend_winsys_glx.c',
 ]
@@ -238,6 +242,10 @@ if with_vrend
 
    if have_egl
       virgl_sources += vrend_winsys_egl_sources
+      if host_machine.system() == 'darwin'
+         virgl_sources += vrend_metal_sources
+         virgl_depends += dependency('appleframeworks', modules: ['Metal', 'Foundation'])
+      endif
    endif
 
    if have_glx
