@@ -14122,8 +14122,10 @@ struct pipe_resource *vrend_get_blob_pipe(struct vrend_context *ctx, uint64_t bl
 }
 
 /* A blob of shm memory, as Venus allocates it on a host without dma-buf,
- * becomes a texture whose one linear plane lies inside the blob. The texture
- * follows the memory around copies and blits, see vrend_resource_shm_fetch.
+ * becomes a texture whose one linear plane lies inside the blob, with
+ * VREND_USE_SHM_IMAGES alone. The texture follows the memory around copies
+ * and blits, see vrend_resource_shm_fetch, but not around sampling, so a
+ * renderer without the flag refuses such a blob as it always did.
  */
 static int
 vrend_resource_create_from_shm(struct virgl_resource *res,
@@ -14243,7 +14245,7 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
       };
       struct vrend_resource *gr;
 
-      if (res->fd_type == VIRGL_RESOURCE_FD_SHM) {
+      if (res->fd_type == VIRGL_RESOURCE_FD_SHM && vrend_state.shm_images) {
          int ret = vrend_resource_create_from_shm(res, &create_args, args, &gr);
          if (ret)
             return ret;
