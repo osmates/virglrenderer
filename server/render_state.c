@@ -210,7 +210,9 @@ render_state_init(uint32_t init_flags)
       }
 #endif
 #ifdef ENABLE_NEPTUNE
-      if (want_neptune && !npt_renderer_init(0, &render_state_npt_cbs)) {
+      const uint32_t npt_flags =
+         init_flags & VIRGL_RENDERER_D3D12 ? NPT_RENDERER_D3D12 : 0;
+      if (want_neptune && !npt_renderer_init(npt_flags, &render_state_npt_cbs)) {
 #ifdef ENABLE_VENUS
          if (want_venus)
             vkr_renderer_fini();

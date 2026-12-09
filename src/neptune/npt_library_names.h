@@ -14,8 +14,10 @@
  *
  * On darwin all three slots name one backend umbrella, dlopened and
  * dlsym'd at runtime: libd3dmetal-native on the x86_64 slice,
- * libdxmt-native on the arm64 slice.  DXMT has no D3D12 entry point, so
- * that slot's dlsym fails and the D3D12 paths degrade cleanly.
+ * libdxmt-native on the arm64 slice.  The D3D12 slot opens only with
+ * VIRGL_RENDERER_D3D12; a DXMT built without D3D12 exports no
+ * D3D12CreateDevice, so that slot's dlsym fails and the D3D12 paths
+ * degrade cleanly.
  */
 
 #define NPT_D3D11_LIBRARY_ENV "NPT_D3D11_LIBRARY_PATH"

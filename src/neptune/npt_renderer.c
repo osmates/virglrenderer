@@ -19,6 +19,10 @@
 #include "npt_library.h"
 #include "npt_profile.h"
 
+#if defined(__APPLE__)
+#include "npt_macho.h"
+#endif
+
 struct npt_renderer_state {
    const struct npt_renderer_callbacks *cbs;
    bool initialized;
@@ -29,15 +33,20 @@ struct npt_renderer_state {
 
 static struct npt_renderer_state npt_state;
 
-/* Whether the D3D12 backend library exists and exports D3D12CreateDevice.
- *
- * Probed with a private dlopen rather than from npt_library state,
- * because the capset is reported before any context -- and so before
- * npt_library_init -- exists.  The dlopen refcount makes the later real
- * load cheap.  A split-arch proxy runs on a different arch than the
- * render server, so its local dlopen proves nothing and the answer has
- * to be overridden instead.
- */
+/* virgl_renderer_set_d3d12_library's path, which the capset reads in place of
+ * NPT_D3D12_LIBRARY_PATH. */
+static char *npt_d3d12_library;
+
+void
+npt_set_d3d12_library(const char *path)
+{
+   free(npt_d3d12_library);
+   npt_d3d12_library = path ? strdup(path) : NULL;
+}
+
+/* Whether the D3D12 library exports D3D12CreateDevice.  A split-arch proxy
+ * runs on another arch than the render server, so its own look proves
+ * nothing there and NPT_CAPSET_D3D12 states the answer instead. */
 static bool
 npt_capset_probe_d3d12(void)
 {
@@ -45,15 +54,20 @@ npt_capset_probe_d3d12(void)
    if (override >= 0)
       return override != 0;
 
-#if defined(__APPLE__) && defined(__aarch64__)
-   /* The arm64 slice's backend is DXMT, which has no D3D12, and the
-    * process filling the capset must not load it to find that out. */
-   return false;
-#elif defined(HAVE_DLFCN_H)
-   const char *path = getenv(NPT_D3D12_LIBRARY_ENV);
+   const char *path = npt_d3d12_library;
+   if (!path)
+      path = getenv(NPT_D3D12_LIBRARY_ENV);
    if (!path)
       path = NPT_D3D12_LIBRARY_DEFAULT;
 
+#if defined(__APPLE__)
+   /* Loading the backend would bring Metal and its threads into the
+    * process filling the capset, so its export trie answers. */
+   const bool has_entry = npt_macho_exports(path, "_D3D12CreateDevice");
+   if (!has_entry)
+      npt_log("capset: %s exports no D3D12CreateDevice", path);
+   return has_entry;
+#elif defined(HAVE_DLFCN_H)
    void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
    if (!handle) {
       npt_log("capset: no D3D12 on this host (%s: %s)", path, dlerror());
@@ -82,7 +96,7 @@ npt_capset_probe_d3d12(void)
  * bit included, where that mirroring cannot hold.
  */
 static uint32_t
-npt_capset_backend_caps(void)
+npt_capset_backend_caps(bool d3d12)
 {
    const char *backend = getenv("NPT_BACKEND");
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -93,12 +107,17 @@ npt_capset_backend_caps(void)
    if (backend && !strcmp(backend, "dxmt")) {
       /* Not EXTENDED_RESOURCE_SHARING: DXMT reports the cap but fails
        * every SHARED_NTHANDLE texture create, so advertising it would
-       * only move an app's failure from the cap check to create time. */
-      return VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_TBDR |
-             VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_MSAA_RTV_FORCED_SC1 |
-             VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_MAP_DEFAULT_BUFFERS |
-             VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_SHADER_CACHE |
-             VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_D3D11_EXTERNAL_BUFFERS;
+       * only move an app's failure from the cap check to create time.
+       * DXIL with D3D12 alone: DXMT's D3D11 parses DXBC, its D3D12 takes
+       * DXIL as well. */
+      uint32_t caps = VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_TBDR |
+                      VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_MSAA_RTV_FORCED_SC1 |
+                      VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_MAP_DEFAULT_BUFFERS |
+                      VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_SHADER_CACHE |
+                      VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_D3D11_EXTERNAL_BUFFERS;
+      if (d3d12)
+         caps |= VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_DXIL;
+      return caps;
    }
 #if defined(__APPLE__)
    /* D3DMetal, the darwin default slice.  It has none of the DXMT bits;
@@ -118,24 +137,27 @@ npt_capset_backend_caps(void)
 }
 
 size_t
-npt_get_capset(void *capset, UNUSED uint32_t flags)
+npt_get_capset(void *capset, uint32_t flags)
 {
    struct virgl_renderer_capset_neptune *c = capset;
    if (c) {
-      /* Probe once; the answer can't change while the process lives. */
-      static int d3d12_state; /* 0 = unprobed, 1 = no, 2 = yes */
-      if (!d3d12_state)
-         d3d12_state = npt_capset_probe_d3d12() ? 2 : 1;
+      const bool allowed = flags & VIRGL_RENDERER_D3D12;
+      const bool d3d12 = allowed && npt_capset_probe_d3d12();
 
       memset(c, 0, sizeof(*c));
       c->wire_format_version = NPT_PROTOCOL_WIRE_VERSION;
-      if (d3d12_state == 2)
+      c->caps_flags = npt_capset_backend_caps(d3d12);
+      if (d3d12)
          c->caps_flags |= VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_D3D12;
-      c->caps_flags |= npt_capset_backend_caps();
 
       const long override = npt_capset_caps_override();
       if (override >= 0)
          c->caps_flags = (uint32_t)override;
+      /* Contexts bind no D3D12 without the flag, which no environment
+       * variable stands in for. */
+      if (!allowed)
+         c->caps_flags &= ~(VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_D3D12 |
+                            VIRGL_RENDERER_CAPSET_NEPTUNE_CAP_DXIL);
       npt_log("capset: wire=%u caps=0x%08x", c->wire_format_version,
               c->caps_flags);
    }
@@ -144,7 +166,7 @@ npt_get_capset(void *capset, UNUSED uint32_t flags)
 }
 
 bool
-npt_renderer_init(UNUSED uint32_t flags, const struct npt_renderer_callbacks *cbs)
+npt_renderer_init(uint32_t flags, const struct npt_renderer_callbacks *cbs)
 {
    if (npt_state.initialized)
       return true;
@@ -157,7 +179,7 @@ npt_renderer_init(UNUSED uint32_t flags, const struct npt_renderer_callbacks *cb
    if (cbs && cbs->debug_logger)
       virgl_log_set_handler(cbs->debug_logger, NULL, NULL);
 
-   npt_library_init(&npt_state.library);
+   npt_library_init(&npt_state.library, flags & NPT_RENDERER_D3D12);
 
    list_inithead(&npt_state.contexts);
 

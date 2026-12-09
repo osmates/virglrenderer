@@ -20,6 +20,8 @@ struct npt_d3d_library;
 
 #define NPT_RENDERER_THREAD_SYNC (1u << 0)
 #define NPT_RENDERER_ASYNC_FENCE_CB (1u << 1)
+/* Contexts may reach the backend's D3D12 (VIRGL_RENDERER_D3D12). */
+#define NPT_RENDERER_D3D12 (1u << 2)
 
 typedef void (*npt_renderer_retire_fence_callback_type)(uint32_t ctx_id,
                                                          uint32_t ring_idx,
@@ -32,6 +34,10 @@ struct npt_renderer_callbacks {
 
 size_t
 npt_get_capset(void *capset, uint32_t flags);
+
+/* virgl_renderer_set_d3d12_library */
+void
+npt_set_d3d12_library(const char *path);
 
 bool
 npt_renderer_init(uint32_t flags, const struct npt_renderer_callbacks *cbs);

@@ -114,8 +114,10 @@ struct npt_d3d_library {
    PFN_dxn_open_existing_heap_from_dmabuf pfn_vkd3d_open_existing_heap_from_dmabuf;
 };
 
+/* With `d3d12` false, every D3D12 entry point stays NULL whatever the backend
+ * exports. */
 bool
-npt_library_init(struct npt_d3d_library *lib);
+npt_library_init(struct npt_d3d_library *lib, bool d3d12);
 
 void
 npt_library_fini(struct npt_d3d_library *lib);

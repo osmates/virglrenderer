@@ -50,6 +50,10 @@
 #include "proxy/proxy_renderer.h"
 #include "virgl_protocol.h"
 
+#ifdef ENABLE_NEPTUNE
+#include "npt_renderer.h"
+#endif
+
 #ifndef WIN32
 #include "util/libsync.h"
 #endif
@@ -601,6 +605,15 @@ int virgl_renderer_set_limits(const struct virgl_renderer_limits *limits)
    }
 #endif
    return EINVAL;
+}
+
+void virgl_renderer_set_d3d12_library(const char *path)
+{
+#ifdef ENABLE_NEPTUNE
+   npt_set_d3d12_library(path);
+#else
+   (void)path;
+#endif
 }
 
 void virgl_renderer_force_ctx_0(void)
