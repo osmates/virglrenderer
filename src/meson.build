@@ -269,6 +269,9 @@ if with_neptune
    if host_machine.system() == 'linux'
       virgl_sources += 'neptune/npt_hostmem.c'
    endif
+   if with_host_darwin
+      virgl_sources += 'neptune/npt_macho.c'
+   endif
    # The renderer takes directx-native's shared-resource descriptors and
    # embedder API, headers only: it runs none of its code.
    virgl_depends += [dependency('directx-native-headers',

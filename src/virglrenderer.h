@@ -181,7 +181,22 @@ struct virgl_renderer_callbacks {
  */
 #define VIRGL_RENDERER_SHM_IMAGES    (1 << 16)
 
+/* Let Neptune contexts reach the host backend's Direct3D 12: the render
+ * server's contexts bind its D3D12 entry points, and the capset reports
+ * D3D12, and DXIL where the backend takes it, when the backend library
+ * exports D3D12CreateDevice.  Without it a context gets no D3D12 device and
+ * the capset has neither bit, whatever the backend or the environment says.
+ */
+#define VIRGL_RENDERER_D3D12         (1 << 17)
+
 VIRGL_EXPORT int virgl_renderer_init(void *cookie, int flags, struct virgl_renderer_callbacks *cb);
+
+/* The backend library the render server's Neptune contexts load, for the
+ * capset to read Direct3D 12 from; on macOS it is read from its exports
+ * without loading it.  With NULL, the default, the capset reads the library
+ * NPT_D3D12_LIBRARY_PATH or the default name gives.  The path is copied.
+ */
+VIRGL_EXPORT void virgl_renderer_set_d3d12_library(const char *path);
 
 #define VIRGL_RENDERER_LIMITS_VERSION 1
 

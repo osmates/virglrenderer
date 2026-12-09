@@ -111,7 +111,7 @@ npt_library_check_abi(void *mod, const char *prefix, const char *what)
  * backend, which the workaround-flags gate below also needs.  False when
  * the backend's directx-native ABI does not match ours. */
 static bool
-npt_library_load_embedder_api(struct npt_d3d_library *lib)
+npt_library_load_embedder_api(struct npt_d3d_library *lib, bool d3d12)
 {
    void *mod = lib->d3d11_module ? lib->d3d11_module
              : lib->dxgi_module  ? lib->dxgi_module
@@ -164,10 +164,11 @@ npt_library_load_embedder_api(struct npt_d3d_library *lib)
          ((union { void *p; PFN_dxn_shared_handle_close f; }){
             .p = npt_library_embedder_sym_optional(mod, prefix,
                                           DXN_SYM_SHARED_HANDLE_CLOSE) }).f;
-      lib->pfn_darwin_open_existing_heap_from_fd =
-         ((union { void *p; PFN_dxn_open_existing_heap_from_fd f; }){
-            .p = npt_library_embedder_sym_optional(
-               mod, prefix, DXN_SYM_OPEN_EXISTING_HEAP_FROM_FD) }).f;
+      if (d3d12)
+         lib->pfn_darwin_open_existing_heap_from_fd =
+            ((union { void *p; PFN_dxn_open_existing_heap_from_fd f; }){
+               .p = npt_library_embedder_sym_optional(
+                  mod, prefix, DXN_SYM_OPEN_EXISTING_HEAP_FROM_FD) }).f;
       lib->pfn_d3d11_buffer_bind_external_fd =
          ((union { void *p; PFN_dxn_d3d11_buffer_bind_external_fd f; }){
             .p = npt_library_embedder_sym_optional(
@@ -191,7 +192,7 @@ npt_library_load_embedder_api(struct npt_d3d_library *lib)
 #endif /* HAVE_DLFCN_H */
 
 bool
-npt_library_init(struct npt_d3d_library *lib)
+npt_library_init(struct npt_d3d_library *lib, bool d3d12)
 {
    memset(lib, 0, sizeof(*lib));
 
@@ -214,12 +215,13 @@ npt_library_init(struct npt_d3d_library *lib)
          dlclose(lib->d3d11_module);
          lib->d3d11_module = NULL;
       } else {
-         /* Optional. */
-         lib->pfn_D3D11On12CreateDevice =
-            ((union { void *p; PFN_D3D11On12CreateDevice f; }){
-               .p = npt_library_sym(lib->d3d11_module,
-                                    "D3D11On12CreateDevice")
-            }).f;
+         /* Optional, and it wraps a D3D12 device. */
+         if (d3d12)
+            lib->pfn_D3D11On12CreateDevice =
+               ((union { void *p; PFN_D3D11On12CreateDevice f; }){
+                  .p = npt_library_sym(lib->d3d11_module,
+                                       "D3D11On12CreateDevice")
+               }).f;
 #ifndef __APPLE__
          /* dxvk's embedder API.  Optional: without it the guest's
           * DYNAMIC buffers stay on the copying map ring. */
@@ -264,7 +266,7 @@ npt_library_init(struct npt_d3d_library *lib)
     * pages the guest never writes.  require_host_import turns that into a
     * loud failure the guest answers by degrading to its sync-copy path.
     * Must be set before the module loads: the config parses once. */
-   {
+   if (d3d12) {
       const char *cfg = getenv("VKD3D_CONFIG");
       if (!cfg || !strstr(cfg, "require_host_import")) {
          if (cfg && cfg[0]) {
@@ -281,8 +283,11 @@ npt_library_init(struct npt_d3d_library *lib)
       }
    }
 
-   lib->d3d12_module = npt_library_open("NPT_D3D12_LIBRARY_PATH",
-                                         NPT_D3D12_LIBRARY_DEFAULT);
+   /* Unless the embedder lets contexts reach the backend's D3D12, no D3D12
+    * entry point is bound, and the capset offers none. */
+   if (d3d12)
+      lib->d3d12_module = npt_library_open("NPT_D3D12_LIBRARY_PATH",
+                                            NPT_D3D12_LIBRARY_DEFAULT);
    if (lib->d3d12_module) {
       lib->pfn_D3D12CreateDevice =
          ((union { void *p; PFN_D3D12CreateDevice f; }){
@@ -340,7 +345,7 @@ npt_library_init(struct npt_d3d_library *lib)
    }
 
 #ifdef __APPLE__
-   if (!npt_library_load_embedder_api(lib)) {
+   if (!npt_library_load_embedder_api(lib, d3d12)) {
       npt_library_fini(lib);
       return false;
    }

@@ -144,4 +144,40 @@ if with_neptune
                        dependencies : neptune_test_depends)
       test(t[0], exe, env : neptune_test_env)
    endforeach
+
+   # Stand-ins for a backend library with and without D3D12, which the
+   # capset reads and the D3D12 test's loader opens.
+   dxn_headers_dep = dependency('directx-native-headers',
+      fallback : ['directx-native', 'directx_native_headers_dep'])
+   npt_fixture_d3d12 = shared_library('npt-fixture-d3d12',
+      'neptune_backend_fixture.c',
+      c_args : ['-DNPT_FIXTURE_D3D12'],
+      dependencies : dxn_headers_dep,
+      gnu_symbol_visibility : 'hidden')
+   npt_fixture_d3d11 = shared_library('npt-fixture-d3d11',
+      'neptune_backend_fixture.c',
+      dependencies : dxn_headers_dep,
+      gnu_symbol_visibility : 'hidden')
+   neptune_d3d12_env = environment()
+   neptune_d3d12_env.set('RENDER_SERVER_EXEC_PATH',
+                         virgl_render_server.full_path())
+   neptune_d3d12_env.set('NPT_TEST_BACKEND_D3D12', npt_fixture_d3d12.full_path())
+   neptune_d3d12_env.set('NPT_TEST_BACKEND_D3D11', npt_fixture_d3d11.full_path())
+   neptune_d3d12_env.set('NPT_TEST_NOT_MACHO',
+                         meson.current_source_dir() / 'test_neptune_d3d12.c')
+   if host_machine.system() == 'darwin'
+      npt_fixture_universal = shared_library('npt-fixture-universal',
+         'neptune_backend_fixture.c',
+         c_args : ['-DNPT_FIXTURE_D3D12', '-arch', 'arm64', '-arch', 'x86_64'],
+         link_args : ['-arch', 'arm64', '-arch', 'x86_64'],
+         dependencies : dxn_headers_dep,
+         gnu_symbol_visibility : 'hidden')
+      neptune_d3d12_env.set('NPT_TEST_BACKEND_UNIVERSAL',
+                            npt_fixture_universal.full_path())
+   endif
+   exe = executable('test_neptune_d3d12', 'test_neptune_d3d12.c',
+                    include_directories : neptune_test_inc,
+                    dependencies : [neptune_test_depends, dxn_headers_dep])
+   test('test_neptune_d3d12', exe, env : neptune_d3d12_env,
+        depends : [npt_fixture_d3d12, npt_fixture_d3d11])
 endif
