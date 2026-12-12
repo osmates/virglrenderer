@@ -75,6 +75,10 @@ struct npt_resource {
    /* fd is a GPU dmabuf rather than a memfd; u.data maps it. */
    bool dmabuf_backed;
 
+   /* Made here for a blob no other context shares, and its fd given to
+    * no D3D library: its memory may go, zeroed, to a later blob. */
+   bool recyclable;
+
    /* Users of u.data that outlive a resource_mutex section: live
     * ID3D12Heap imports aliasing it, an import in progress, and a
     * MAP/UNMAP copying through it.  DESTROY_RESOURCE is a virtio control
@@ -84,6 +88,18 @@ struct npt_resource {
     * completes the free.  Both fields are guarded by resource_mutex. */
    uint32_t pin_count;
    bool zombie;
+};
+
+/* A guest driver that maps each new staging texture through a new pool
+ * blob, as the Windows 3D driver does, otherwise gets fresh memory each
+ * time, which faults in page by page on both sides. */
+#define NPT_SHM_CACHE_SLOTS 2
+#define NPT_SHM_CACHE_MIN_SIZE (1u << 20)
+
+struct npt_shm_cache_entry {
+   int fd;
+   uint8_t *data;
+   size_t size;
 };
 
 struct npt_context {
@@ -142,6 +158,11 @@ struct npt_context {
 
    mtx_t resource_mutex;
    struct hash_table *resource_table;
+
+   /* Zeroed memory of destroyed recyclable blobs, for the next blob of
+    * the same size; guarded by resource_mutex. */
+   struct npt_shm_cache_entry shm_cache[NPT_SHM_CACHE_SLOTS];
+   uint32_t shm_cache_count;
 
    /* Active sync maps, keyed (resource_id, subresource); see
     * npt_sync_map_entry.  Touched only from the ring thread. */
