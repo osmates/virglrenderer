@@ -114,6 +114,7 @@ npt_heap12_open_host_heap(void *device, struct npt_resource *res,
       return NPT_E_INVALIDARG;
    }
 
+   res->recyclable = false;
    const HRESULT hr = npt_heap12_import(lib, device, res, cmd, out_heap);
    if (NPT_FAILED(hr) || !*out_heap)
       npt_log("create_heap_from_shmem: import of res=%u off=%u size=%" PRIu64

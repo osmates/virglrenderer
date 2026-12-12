@@ -88,6 +88,74 @@ npt_context_free_resource(struct hash_entry *entry)
    npt_resource_free(entry->data);
 }
 
+/* The memory of a destroyed recyclable resource, zeroed as a new blob's
+ * would be, waits for the next blob of its size in place of the oldest. */
+static bool
+npt_context_cache_shm(struct npt_context *ctx, struct npt_resource *res)
+{
+   if (!res->recyclable || res->size < NPT_SHM_CACHE_MIN_SIZE ||
+       res->u.fd < 0 || !res->u.data)
+      return false;
+
+   memset(res->u.data, 0, res->size);
+
+   mtx_lock(&ctx->resource_mutex);
+   const bool full = ctx->shm_cache_count == NPT_SHM_CACHE_SLOTS;
+   const struct npt_shm_cache_entry oldest = ctx->shm_cache[0];
+   if (full) {
+      memmove(&ctx->shm_cache[0], &ctx->shm_cache[1],
+              (NPT_SHM_CACHE_SLOTS - 1) * sizeof(ctx->shm_cache[0]));
+      ctx->shm_cache_count--;
+   }
+   ctx->shm_cache[ctx->shm_cache_count++] = (struct npt_shm_cache_entry){
+      .fd = res->u.fd,
+      .data = res->u.data,
+      .size = res->size,
+   };
+   mtx_unlock(&ctx->resource_mutex);
+
+   if (full) {
+      munmap(oldest.data, oldest.size);
+      close(oldest.fd);
+   }
+   free(res);
+   return true;
+}
+
+/* The latest memory of that size, or -1.  The fd returned is the
+ * caller's; the mapping stays the new resource's, over the dup it keeps.
+ * The latest is likeliest the one the guest's driver puts back where it
+ * was, as it frees a pool blob and then makes the next. */
+static int
+npt_context_take_cached_shm(struct npt_context *ctx, uint64_t size,
+                            void **out_data)
+{
+   int fd = -1;
+   mtx_lock(&ctx->resource_mutex);
+   for (uint32_t i = ctx->shm_cache_count; i-- > 0;) {
+      if (ctx->shm_cache[i].size != size)
+         continue;
+      fd = ctx->shm_cache[i].fd;
+      *out_data = ctx->shm_cache[i].data;
+      memmove(&ctx->shm_cache[i], &ctx->shm_cache[i + 1],
+              (ctx->shm_cache_count - i - 1) * sizeof(ctx->shm_cache[0]));
+      ctx->shm_cache_count--;
+      break;
+   }
+   mtx_unlock(&ctx->resource_mutex);
+   return fd;
+}
+
+static void
+npt_context_drop_cached_shm(struct npt_context *ctx)
+{
+   for (uint32_t i = 0; i < ctx->shm_cache_count; i++) {
+      munmap(ctx->shm_cache[i].data, ctx->shm_cache[i].size);
+      close(ctx->shm_cache[i].fd);
+   }
+   ctx->shm_cache_count = 0;
+}
+
 void
 npt_context_free_detached_resource(struct npt_resource *res)
 {
@@ -122,8 +190,9 @@ npt_context_unpin_resource(struct npt_context *ctx, struct npt_resource *res)
 
    if (free_now) {
       npt_log("last pin on destroyed res %u dropped; completing deferred "
-              "munmap", res_id);
-      npt_context_free_detached_resource(res);
+              "free", res_id);
+      if (!npt_context_cache_shm(ctx, res))
+         npt_context_free_detached_resource(res);
    }
 }
 
@@ -1319,6 +1388,7 @@ npt_context_destroy(struct npt_context *ctx)
    mtx_destroy(&ctx->heap_import_mutex);
 
    _mesa_hash_table_destroy(ctx->resource_table, npt_context_free_resource);
+   npt_context_drop_cached_shm(ctx);
    mtx_destroy(&ctx->resource_mutex);
 
    if (ctx->sync_maps.count)
@@ -1707,7 +1777,7 @@ npt_context_create_resource(struct npt_context *ctx,
                             uint32_t res_id,
                             uint64_t blob_id,
                             uint64_t blob_size,
-                            UNUSED uint32_t blob_flags,
+                            uint32_t blob_flags,
                             struct virgl_context_blob *out_blob)
 {
    if (blob_id == 0) {
@@ -1721,12 +1791,19 @@ npt_context_create_resource(struct npt_context *ctx,
       if (dmabuf_backed)
          npt_log("create_resource: res %u (%" PRIu64 " bytes) backed by "
                  "a GPU dmabuf", res_id, blob_size);
-      if (fd < 0)
+      const bool recyclable =
+         !dmabuf_backed && !(blob_flags & (VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE |
+                                           VIRGL_RENDERER_BLOB_FLAG_USE_CROSS_DEVICE));
+      void *data = NULL;
+      if (recyclable)
+         fd = npt_context_take_cached_shm(ctx, blob_size, &data);
+      if (fd < 0 && !dmabuf_backed)
          fd = os_create_anonymous_file(blob_size, "npt-shmem");
       if (fd < 0)
          return false;
 
-      void *data = mmap(NULL, blob_size, PROT_WRITE | PROT_READ, MAP_SHARED, fd, 0);
+      if (!data)
+         data = mmap(NULL, blob_size, PROT_WRITE | PROT_READ, MAP_SHARED, fd, 0);
       if (data == MAP_FAILED) {
          close(fd);
          return false;
@@ -1744,6 +1821,7 @@ npt_context_create_resource(struct npt_context *ctx,
       res->size = blob_size;
       res->u.data = data;
       res->dmabuf_backed = dmabuf_backed;
+      res->recyclable = recyclable;
 
 #ifdef __linux__
       /* Seal against shrink so the memfd can back a udmabuf for a D3D12
@@ -1965,5 +2043,6 @@ npt_context_destroy_resource(struct npt_context *ctx, uint32_t res_id)
       return;
    }
 
-   npt_resource_free(res);
+   if (!npt_context_cache_shm(ctx, res))
+      npt_resource_free(res);
 }

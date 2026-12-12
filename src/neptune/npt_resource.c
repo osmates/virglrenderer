@@ -621,6 +621,8 @@ npt_resource_bind_d3d11_buffer_shmem(struct npt_context *ctx,
               shmem->size, byte_size);
       hr = NPT_E_INVALIDARG;
    } else {
+      /* The backend keeps the memory past the resource. */
+      shmem->recyclable = false;
 #ifdef __linux__
       /* dxvk imports a dmabuf: the blob's own, or a udmabuf of its
        * memfd. */
