@@ -421,6 +421,7 @@ struct global_renderer_state {
    bool stop_sync_thread : 1;
    /* async fence callback */
    bool use_async_fence_cb : 1;
+   bool use_thread_sync : 1;
 
 #ifdef HAVE_EPOXY_EGL_H
    bool use_egl_fence : 1;
@@ -8031,7 +8032,8 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
 
    vrend_state.eventfd.read_fd = -1;
    vrend_state.eventfd.write_fd = -1;
-   if (flags & VREND_USE_THREAD_SYNC) {
+   vrend_state.use_thread_sync = flags & VREND_USE_THREAD_SYNC;
+   if (vrend_state.use_thread_sync) {
       if (flags & VREND_USE_ASYNC_FENCE_CB)
          vrend_state.use_async_fence_cb = true;
       vrend_renderer_use_threaded_sync();
@@ -14068,7 +14070,8 @@ void vrend_renderer_reset(void)
 
    vrend_state.ctx0 = vrend_create_context(0, strlen("HOST"), "HOST");
 
-   if (vrend_state.use_async_fence_cb)
+   /* prepare_reset stopped the sync thread, which a client polling the eventfd still waits on */
+   if (vrend_state.use_thread_sync)
       vrend_renderer_use_threaded_sync();
 }
 
