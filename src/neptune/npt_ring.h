@@ -14,6 +14,10 @@
 #include "npt_profile.h"
 #include "neptune-protocol/npt_protocol_transport.h"
 
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
+
 /* Bounded by the 32-bit head/tail counter. */
 #define NPT_RING_BUFFER_MAX_SIZE (16u * 1024 * 1024)
 
@@ -82,8 +86,8 @@ struct npt_ring {
    cnd_t cond;
    thrd_t thread;
    atomic_bool started;
-   /* This thread runs QOS_CLASS_UTILITY (efficiency cores). */
-   bool qos_utility;
+   /* This thread runs npt_ring_qos_class(true). */
+   bool qos_multi;
 
    /* Both guarded by ring->mutex: set there by the notify helpers,
     * cleared and re-tested there by the ring thread's idle wait, which
@@ -264,6 +268,11 @@ npt_ring_watch_add(struct npt_ring *ring, struct npt_ring_watch *watch);
 /* Settle the watches `head` has reached; called by the decode loop. */
 void
 npt_ring_settle_watches(struct npt_ring *ring, uint32_t head);
+
+#if defined(__APPLE__)
+qos_class_t
+npt_ring_qos_class(bool multi_ring);
+#endif
 
 static inline void
 npt_ring_set_status_bits(struct npt_ring *ring, uint32_t mask)

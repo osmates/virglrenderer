@@ -380,6 +380,18 @@ npt_ring_submit_cmd(struct npt_ring *ring,
    return true;
 }
 
+#if defined(__APPLE__)
+/* A lone ring is on the frame's critical path.  The rings of a context with
+ * more run level with the vCPU threads.  Every D3D12 context has two, its
+ * own and the gate ring, and UTILITY's timer slack made their relax sleeps
+ * and parks end milliseconds late: a 1 ms park woke 2 to 5 ms late. */
+qos_class_t
+npt_ring_qos_class(bool multi_ring)
+{
+   return multi_ring ? QOS_CLASS_USER_INITIATED : QOS_CLASS_USER_INTERACTIVE;
+}
+#endif
+
 static int
 npt_ring_thread(void *arg)
 {
@@ -393,34 +405,20 @@ npt_ring_thread(void *arg)
 
 #if defined(__APPLE__)
    /* Darwin has no per-thread nice: setpriority(PRIO_PROCESS, 0, ...)
-    * is process-wide here (the "0 means calling thread" behaviour the
-    * guest value is meant for is a Linux extension), so honouring the
-    * guest's nice would renice the WHOLE render server -- every ring of
-    * every context in it -- on behalf of one guest thread.  Set the QoS
-    * class instead: it is per-thread and it, not nice, is what decides
-    * scheduling band and core placement on macOS.
-    *
-    * Every ring of a multi-ring guest runs UTILITY, which on Apple silicon
-    * confines the thread to the efficiency cores: those threads mostly
-    * poll (npt_ring_relax between bursts, the bounded park when idle),
-    * there is one per recording thread, and on the performance cores they
-    * take time from the vCPU threads that is worth more than their decode
-    * speed.  A single-ring guest keeps its one ring USER_INTERACTIVE: that
-    * decoder is on the frame's critical path and loses frame time on an
-    * efficiency core.  The first ring therefore starts USER_INTERACTIVE
-    * and moves itself once the context turns multi-ring (see the loop). */
-   ring->qos_utility =
+    * is process-wide here, so honouring the guest's nice would renice
+    * every ring of every context in the render server.  The QoS class is
+    * per-thread and decides scheduling band and core placement. */
+   ring->qos_multi =
       atomic_load_explicit(&ctx->multi_ring, memory_order_acquire);
    {
-      const int qos_rc = pthread_set_qos_class_self_np(
-         ring->qos_utility ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0);
+      const int qos_rc =
+         pthread_set_qos_class_self_np(npt_ring_qos_class(ring->qos_multi), 0);
       static _Atomic bool qos_logged;
       if (!atomic_exchange(&qos_logged, true)) {
          qos_class_t got = QOS_CLASS_UNSPECIFIED;
          pthread_get_qos_class_np(pthread_self(), &got, NULL);
-         npt_log("ring thread QoS: set rc=%d, effective class=0x%x "
-                 "(USER_INTERACTIVE=0x%x UTILITY=0x%x)", qos_rc, (unsigned)got,
-                 (unsigned)QOS_CLASS_USER_INTERACTIVE, (unsigned)QOS_CLASS_UTILITY);
+         npt_log("ring thread QoS: set rc=%d, effective class=0x%x", qos_rc,
+                 (unsigned)got);
       }
    }
 #elif !defined(_WIN32)
@@ -446,10 +444,10 @@ npt_ring_thread(void *arg)
    int ret = 0;
    while (ring->started) {
 #if defined(__APPLE__)
-      if (unlikely(!ring->qos_utility) &&
+      if (unlikely(!ring->qos_multi) &&
           atomic_load_explicit(&ctx->multi_ring, memory_order_acquire)) {
-         pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
-         ring->qos_utility = true;
+         pthread_set_qos_class_self_np(npt_ring_qos_class(true), 0);
+         ring->qos_multi = true;
       }
 #endif
       /* An empty ring past the idle timeout waits; feedback decides only
