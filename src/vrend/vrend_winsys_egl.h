@@ -88,6 +88,8 @@ void *virgl_egl_aux_plane_image_from_gbm_bo(struct virgl_egl *egl, struct gbm_bo
 
 bool virgl_egl_supports_fences(struct virgl_egl *egl);
 EGLSyncKHR virgl_egl_fence_create(struct virgl_egl *egl);
+bool virgl_egl_supports_fence_sync(struct virgl_egl *egl);
+EGLSyncKHR virgl_egl_fence_sync_create(struct virgl_egl *egl);
 void virgl_egl_fence_destroy(struct virgl_egl *egl, EGLSyncKHR fence);
 bool virgl_egl_client_wait_fence(struct virgl_egl *egl, EGLSyncKHR fence, uint64_t timeout_ns);
 bool virgl_egl_export_signaled_fence(struct virgl_egl *egl, int *out_fd);

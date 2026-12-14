@@ -69,6 +69,7 @@
 #define EGL_EXT_DEVICE_ENUMERATION             BIT(10)
 #define EGL_EXT_DEVICE_QUERY                   BIT(11)
 #define EGL_EXT_PLATFORM_DEVICE                BIT(12)
+#define EGL_KHR_FENCE_SYNC                     BIT(13)
 
 static const struct {
    uint32_t bit;
@@ -86,6 +87,7 @@ static const struct {
    { EGL_EXT_DEVICE_ENUMERATION, "EGL_EXT_device_enumeration" },
    { EGL_EXT_DEVICE_QUERY, "EGL_EXT_device_query" },
    { EGL_EXT_PLATFORM_DEVICE, "EGL_EXT_platform_device" },
+   { EGL_KHR_FENCE_SYNC, "EGL_KHR_fence_sync" },
 };
 
 struct egl_funcs {
@@ -979,6 +981,19 @@ EGLSyncKHR virgl_egl_fence_create(struct virgl_egl *egl)
    return eglCreateSyncKHR(egl->egl_display, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
 }
 
+bool virgl_egl_supports_fence_sync(struct virgl_egl *egl)
+{
+   return (egl && has_bit(egl->extension_bits, EGL_KHR_FENCE_SYNC));
+}
+
+EGLSyncKHR virgl_egl_fence_sync_create(struct virgl_egl *egl)
+{
+   if (!virgl_egl_supports_fence_sync(egl))
+      return EGL_NO_SYNC_KHR;
+
+   return eglCreateSyncKHR(egl->egl_display, EGL_SYNC_FENCE_KHR, NULL);
+}
+
 void virgl_egl_fence_destroy(struct virgl_egl *egl, EGLSyncKHR fence) {
    eglDestroySyncKHR(egl->egl_display, fence);
 }
@@ -1030,6 +1045,12 @@ bool virgl_egl_export_signaled_fence(struct virgl_egl *egl, int *out_fd) {
 }
 
 bool virgl_egl_export_fence(struct virgl_egl *egl, EGLSyncKHR fence, int *out_fd) {
+   /* an EGL_KHR_fence_sync fence has no fd */
+   if (!virgl_egl_supports_fences(egl)) {
+      *out_fd = EGL_NO_NATIVE_FENCE_FD_ANDROID;
+      return false;
+   }
+
    *out_fd = eglDupNativeFenceFDANDROID(egl->egl_display, fence);
    return *out_fd != EGL_NO_NATIVE_FENCE_FD_ANDROID;
 }
