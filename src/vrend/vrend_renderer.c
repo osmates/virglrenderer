@@ -103,6 +103,16 @@ static const uint32_t fake_occlusion_query_samples_passed_default = 1024;
 
 const struct vrend_if_cbs *vrend_clicbs;
 
+enum vrend_fence_type {
+   VREND_FENCE_GL,
+   /* EGL_ANDROID_native_fence_sync, whose fd is exported to the client */
+   VREND_FENCE_EGL_NATIVE,
+   /* EGL_KHR_fence_sync, which the sync thread waits on outside of any GL
+    * call: ANGLE holds its share group lock across glClientWaitSync, which
+    * stalls every other context until the fence signals. */
+   VREND_FENCE_EGL_SYNC,
+};
+
 struct vrend_fence {
    /* When the sync thread is waiting on the fence and the main thread
     * destroys the context, ctx is set to NULL.  Otherwise, ctx is always
@@ -423,13 +433,12 @@ struct global_renderer_state {
    bool use_async_fence_cb : 1;
    bool use_thread_sync : 1;
 
-#ifdef HAVE_EPOXY_EGL_H
-   bool use_egl_fence : 1;
-#endif
    bool d3d_share_texture : 1;
    bool shm_images : 1;
    bool gbm_layout_feat : 1;
    bool angle_texture_multisample : 1;
+
+   enum vrend_fence_type fence_type;
 };
 
 struct sysval_uniform_block {
@@ -7509,7 +7518,7 @@ static void free_fence_locked(struct vrend_fence *fence)
 {
    list_del(&fence->fences);
 #ifdef HAVE_EPOXY_EGL_H
-   if (vrend_state.use_egl_fence) {
+   if (vrend_state.fence_type != VREND_FENCE_GL) {
       virgl_egl_fence_destroy(egl, fence->eglsyncobj);
    } else
 #endif
@@ -7564,7 +7573,7 @@ static bool do_wait(struct vrend_fence *fence, bool can_block)
 
    do {
 #ifdef HAVE_EPOXY_EGL_H
-      if (vrend_state.use_egl_fence) {
+      if (vrend_state.fence_type != VREND_FENCE_GL) {
          done = virgl_egl_client_wait_fence(egl, fence->eglsyncobj, timeout);
       } else
 #endif
@@ -8053,8 +8062,12 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
    if (flags & VREND_USE_EXTERNAL_BLOB)
       vrend_state.use_external_blob = true;
 
+   vrend_state.fence_type = VREND_FENCE_GL;
 #ifdef HAVE_EPOXY_EGL_H
-   vrend_state.use_egl_fence = virgl_egl_supports_fences(egl);
+   if (virgl_egl_supports_fences(egl))
+      vrend_state.fence_type = VREND_FENCE_EGL_NATIVE;
+   else if (vrend_state.sync_thread && virgl_egl_supports_fence_sync(egl))
+      vrend_state.fence_type = VREND_FENCE_EGL_SYNC;
 #endif
 
    if (!vrend_check_no_error(vrend_state.ctx0)) {
@@ -11959,8 +11972,10 @@ int vrend_renderer_create_fence(struct vrend_context *ctx,
    fence->fence_id = fence_id;
 
 #ifdef HAVE_EPOXY_EGL_H
-   if (vrend_state.use_egl_fence) {
+   if (vrend_state.fence_type == VREND_FENCE_EGL_NATIVE) {
       fence->eglsyncobj = virgl_egl_fence_create(egl);
+   } else if (vrend_state.fence_type == VREND_FENCE_EGL_SYNC) {
+      fence->eglsyncobj = virgl_egl_fence_sync_create(egl);
    } else
 #endif
    {
@@ -11972,7 +11987,7 @@ int vrend_renderer_create_fence(struct vrend_context *ctx,
       goto fail;
 
 #ifdef HAVE_EPOXY_EGL_H
-   if (vrend_state.use_egl_fence) {
+   if (vrend_state.fence_type == VREND_FENCE_EGL_NATIVE) {
       int fence_fd = -1;
       if (virgl_egl_export_fence(egl, fence->eglsyncobj, &fence_fd) &&
           virgl_fence_set_fd(fence_id, fence_fd))
