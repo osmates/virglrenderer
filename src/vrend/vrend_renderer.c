@@ -380,6 +380,8 @@ struct global_renderer_state {
    virgl_gl_context sync_context;
 
    cnd_t fence_cond;
+   /* read by the sync thread while it waits on a fence */
+   atomic_bool stop_sync_thread;
 
    /* only used with async fence callback */
    atomic_bool has_waiting_queries;
@@ -417,8 +419,6 @@ struct global_renderer_state {
    bool use_integer : 1;
    /* these appeared broken on at least one driver */
    bool use_explicit_locations : 1;
-   /* threaded sync */
-   bool stop_sync_thread : 1;
    /* async fence callback */
    bool use_async_fence_cb : 1;
    bool use_thread_sync : 1;
@@ -7492,7 +7492,7 @@ static void vrend_free_sync_thread(void)
       return;
 
    mtx_lock(&vrend_state.fence_mutex);
-   vrend_state.stop_sync_thread = true;
+   atomic_store(&vrend_state.stop_sync_thread, true);
    cnd_signal(&vrend_state.fence_cond);
    mtx_unlock(&vrend_state.fence_mutex);
 
@@ -7555,22 +7555,27 @@ static void vrend_free_fences_for_context(struct vrend_context *ctx)
    }
 }
 
+/* A blocking wait gives up, unsignaled, once the sync thread is told to stop:
+ * a fence that never signals must not hold up a reset or fini. */
 static bool do_wait(struct vrend_fence *fence, bool can_block)
 {
-#ifdef HAVE_EPOXY_EGL_H
-   if (vrend_state.use_egl_fence)
-      return virgl_egl_client_wait_fence(egl, fence->eglsyncobj, can_block);
-#endif
+   const uint64_t timeout = can_block ? 1000000000 : 0;
+   bool done;
 
-   bool done = false;
-   int timeout = can_block ? 1000000000 : 0;
    do {
-      GLenum glret = glClientWaitSync(fence->glsyncobj, 0, timeout);
-      if (glret == GL_WAIT_FAILED) {
-         virgl_warn("Wait sync failed: illegal fence object %p\n", (void*) fence->glsyncobj);
+#ifdef HAVE_EPOXY_EGL_H
+      if (vrend_state.use_egl_fence) {
+         done = virgl_egl_client_wait_fence(egl, fence->eglsyncobj, timeout);
+      } else
+#endif
+      {
+         GLenum glret = glClientWaitSync(fence->glsyncobj, 0, timeout);
+         if (glret == GL_WAIT_FAILED) {
+            virgl_warn("Wait sync failed: illegal fence object %p\n", (void*) fence->glsyncobj);
+         }
+         done = glret != GL_TIMEOUT_EXPIRED;
       }
-      done = glret != GL_TIMEOUT_EXPIRED;
-   } while (!done && can_block);
+   } while (!done && can_block && !atomic_load(&vrend_state.stop_sync_thread));
 
    return done;
 }
@@ -7599,7 +7604,14 @@ static void wait_sync(struct vrend_fence *fence)
    struct vrend_context *ctx = fence->ctx;
 
    bool signal_poll = atomic_load(&vrend_state.has_waiting_queries);
-   do_wait(fence, /* can_block */ true);
+   if (!do_wait(fence, /* can_block */ true)) {
+      /* stopping: back on the wait list, which the reset or fini frees */
+      mtx_lock(&vrend_state.fence_mutex);
+      list_add(&fence->fences, &vrend_state.fence_wait_list);
+      vrend_state.fence_waiting = NULL;
+      mtx_unlock(&vrend_state.fence_mutex);
+      return;
+   }
 
    mtx_lock(&vrend_state.fence_mutex);
    if (vrend_state.use_async_fence_cb) {
@@ -7663,7 +7675,7 @@ static int thread_sync(UNUSED void *arg)
    mtx_lock(&vrend_state.fence_mutex);
    vrend_clicbs->make_current_surfaceless(gl_context);
 
-   while (!vrend_state.stop_sync_thread) {
+   while (!atomic_load(&vrend_state.stop_sync_thread)) {
       if (list_is_empty(&vrend_state.fence_wait_list) &&
           cnd_wait(&vrend_state.fence_cond, &vrend_state.fence_mutex) != 0) {
          virgl_warn("Error while waiting on condition\n");
@@ -7671,7 +7683,7 @@ static int thread_sync(UNUSED void *arg)
       }
 
       list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_wait_list, fences) {
-         if (vrend_state.stop_sync_thread)
+         if (atomic_load(&vrend_state.stop_sync_thread))
             break;
          list_del(&fence->fences);
          vrend_state.fence_waiting = fence;
@@ -7695,7 +7707,7 @@ static void vrend_renderer_use_threaded_sync(void)
    ctx_params.major_ver = vrend_state.gl_major_ver;
    ctx_params.minor_ver = vrend_state.gl_minor_ver;
 
-   vrend_state.stop_sync_thread = false;
+   atomic_store(&vrend_state.stop_sync_thread, false);
 
    vrend_state.sync_context = vrend_clicbs->create_gl_context_surfaceless(0, &ctx_params);
    if (vrend_state.sync_context == NULL) {
