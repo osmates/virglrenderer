@@ -52,7 +52,7 @@ vrend_metal_linear_alignment(void *device, enum virgl_formats format)
 void *
 vrend_metal_texture_over_shm(void *device, void *map, size_t map_size,
                              enum virgl_formats format, uint32_t width,
-                             uint32_t height, uint32_t stride)
+                             uint32_t height, size_t offset, uint32_t stride)
 {
    @autoreleasepool {
       id<MTLDevice> dev = (id<MTLDevice>)device;
@@ -77,7 +77,7 @@ vrend_metal_texture_over_shm(void *device, void *map, size_t map_size,
       descriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
                          MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
       id<MTLTexture> texture =
-         [buffer newTextureWithDescriptor:descriptor offset:0 bytesPerRow:stride];
+         [buffer newTextureWithDescriptor:descriptor offset:offset bytesPerRow:stride];
       [buffer release];
       return texture;
    }

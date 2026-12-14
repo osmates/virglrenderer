@@ -176,8 +176,9 @@ struct virgl_renderer_callbacks {
 
 /* Share images between virgl and Venus contexts in shm, on a host without
  * dma-buf: shareable virgl textures are linear and export as shm,
- * PIPE_RESOURCE_SET_TYPE takes Venus' shm blobs, and Venus offers the guest
- * external memory and the linear DRM format modifier.
+ * PIPE_RESOURCE_SET_TYPE takes shm blobs Metal cannot view in place as copies,
+ * and Venus offers the guest external memory and the linear DRM format
+ * modifier.
  */
 #define VIRGL_RENDERER_SHM_IMAGES    (1 << 16)
 

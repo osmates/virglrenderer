@@ -9093,7 +9093,7 @@ static void vrend_resource_shm_image_init(struct vrend_resource *gr, uint32_t fo
    }
 
    texture = vrend_metal_texture_over_shm(device, map, size, format, gr->base.width0,
-                                          gr->base.height0, stride);
+                                          gr->base.height0, 0, stride);
    if (!texture) {
       virgl_error("%s: Metal made no texture of format %u over shm\n", __func__, format);
       close(fd);
@@ -14167,11 +14167,81 @@ struct pipe_resource *vrend_get_blob_pipe(struct vrend_context *ctx, uint64_t bl
    return NULL;
 }
 
-/* A blob of shm memory, as Venus allocates it on a host without dma-buf,
- * becomes a texture whose one linear plane lies inside the blob, with
- * VREND_USE_SHM_IMAGES alone. The texture follows the memory around copies
- * and blits, see vrend_resource_shm_fetch, but not around sampling, so a
- * renderer without the flag refuses such a blob as it always did.
+/* A shm blob whose plane Metal can take in place, as the Direct3D renderer's
+ * shared textures and Venus' linear images are laid out, becomes an EGL image
+ * of a Metal texture over the blob's own memory: copies, blits and sampling
+ * all see what the blob's writer wrote, and nothing is copied. The texture
+ * holds a mapping of its own and a duplicate of the descriptor, which a
+ * resource that shares an image keeps too, see vrend_resource_shm_image_init.
+ */
+static bool
+vrend_resource_shm_view(struct vrend_resource *gr, int fd, uint64_t blob_size,
+                        const struct vrend_renderer_resource_set_type_args *args)
+{
+#if defined(__APPLE__) && defined(HAVE_EPOXY_EGL_H)
+   const uint64_t page_size = getpagesize();
+   const uint64_t size = align64(blob_size, page_size);
+   void *device, *map, *texture;
+   uint32_t alignment;
+   EGLImageKHR image;
+   int own_fd;
+
+   device = virgl_egl_metal_device(egl);
+   if (!device)
+      return false;
+
+   alignment = vrend_metal_linear_alignment(device, args->format);
+   if (!alignment || args->plane_offsets[0] % alignment || args->plane_strides[0] % alignment ||
+       size > SIZE_MAX)
+      return false;
+
+   own_fd = os_dupfd_cloexec(fd);
+   if (own_fd < 0)
+      return false;
+
+   map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, own_fd, 0);
+   if (map == MAP_FAILED) {
+      close(own_fd);
+      return false;
+   }
+
+   texture = vrend_metal_texture_over_shm(device, map, size, args->format, args->width,
+                                          args->height, args->plane_offsets[0],
+                                          args->plane_strides[0]);
+   if (!texture) {
+      close(own_fd);
+      return false;
+   }
+
+   image = virgl_egl_image_from_metal_texture(egl, texture);
+   vrend_metal_release(texture);
+   if (image == EGL_NO_IMAGE_KHR) {
+      close(own_fd);
+      return false;
+   }
+
+   gr->egl_image = image;
+   gr->storage_bits |= VREND_STORAGE_EGL_IMAGE;
+   gr->shm_image_fd = own_fd;
+   gr->shm_image_stride = args->plane_strides[0];
+   gr->shm_image_size = size;
+   return true;
+#else
+   (void)gr;
+   (void)fd;
+   (void)blob_size;
+   (void)args;
+   return false;
+#endif
+}
+
+/* A blob of shm memory, as Venus and the Direct3D renderer allocate it on a
+ * host without dma-buf, becomes a texture whose one linear plane lies inside
+ * the blob: a view of the memory where Metal takes the plane in place, see
+ * vrend_resource_shm_view, or else, with VREND_USE_SHM_IMAGES alone, a texture
+ * that follows the memory around copies and blits, see
+ * vrend_resource_shm_fetch, but not around sampling. A renderer without the
+ * flag refuses a blob it cannot view, as it always did.
  */
 static int
 vrend_resource_create_from_shm(struct virgl_resource *res,
@@ -14216,6 +14286,23 @@ vrend_resource_create_from_shm(struct virgl_resource *res,
    if (virgl_resource_export_fd(res, &fd) != VIRGL_RESOURCE_FD_SHM) {
       if (fd >= 0)
          close(fd);
+      FREE(gr);
+      return EINVAL;
+   }
+
+   if (vrend_resource_shm_view(gr, fd, res->map_size, args)) {
+      close(fd);
+      ret = vrend_resource_alloc_texture(gr, gr->base.format, NULL);
+      if (ret) {
+         vrend_renderer_resource_destroy(gr);
+         return ret;
+      }
+      *out = gr;
+      return 0;
+   }
+
+   if (!vrend_state.shm_images) {
+      close(fd);
       FREE(gr);
       return EINVAL;
    }
@@ -14291,7 +14378,7 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
       };
       struct vrend_resource *gr;
 
-      if (res->fd_type == VIRGL_RESOURCE_FD_SHM && vrend_state.shm_images) {
+      if (res->fd_type == VIRGL_RESOURCE_FD_SHM) {
          int ret = vrend_resource_create_from_shm(res, &create_args, args, &gr);
          if (ret)
             return ret;
