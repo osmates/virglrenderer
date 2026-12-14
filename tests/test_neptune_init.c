@@ -122,10 +122,16 @@ test_neptune_get_capset(void)
    unsetenv("NPT_BACKEND");
 #endif
 
-   /* NPT_CAPSET_CAPS overrides the whole word. */
+   /* NPT_CAPSET_CAPS overrides the whole word, in a build that reads it. */
+   virgl_renderer_fill_caps(VIRTGPU_DRM_CAPSET_NEPTUNE, 0, &caps);
+   const uint32_t derived = caps.caps_flags;
    setenv("NPT_CAPSET_CAPS", "0x22", 1);
    virgl_renderer_fill_caps(VIRTGPU_DRM_CAPSET_NEPTUNE, 0, &caps);
+#ifdef ENABLE_NEPTUNE_CAPSET_OVERRIDES
    EXPECT(caps.caps_flags == 0x22u);
+#else
+   EXPECT(caps.caps_flags == derived);
+#endif
    unsetenv("NPT_CAPSET_CAPS");
 
    teardown();

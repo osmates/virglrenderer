@@ -46,7 +46,8 @@ npt_set_d3d12_library(const char *path)
 
 /* Whether the D3D12 library exports D3D12CreateDevice.  A split-arch proxy
  * runs on another arch than the render server, so its own look proves
- * nothing there and NPT_CAPSET_D3D12 states the answer instead. */
+ * nothing there and NPT_CAPSET_D3D12 states the answer instead, in a build
+ * that reads the overrides. */
 static bool
 npt_capset_probe_d3d12(void)
 {
@@ -93,7 +94,8 @@ npt_capset_probe_d3d12(void)
  * a fixed per-backend table.
  *
  * npt_capset_caps_override replaces the whole derived word, the D3D12
- * bit included, where that mirroring cannot hold.
+ * bit included, where that mirroring cannot hold, in a build that reads
+ * the overrides.
  */
 static uint32_t
 npt_capset_backend_caps(bool d3d12)

@@ -6,6 +6,7 @@
 #include "npt_common.h"
 
 #include <stdarg.h>
+#include <stdlib.h>
 #include <time.h>
 
 #ifndef _WIN32
@@ -31,21 +32,36 @@ DEBUG_GET_ONCE_NUM_OPTION(npt_profile_period_ms_raw,
  * virtio device, which need not share an environment -- or an
  * architecture -- with the render server that will load the backend, so
  * a deployment that splits the two has to be able to state the answers
- * outright.  Each returns a negative value when unset.
+ * outright.  Only a build with -Dcapset-overrides=true reads them: in any
+ * other the environment of the process hosting the device cannot add
+ * D3D12 or other bits the backend lacks.  Each returns a negative value
+ * when unset or not read.
  *
  * Read on every call rather than cached like the options above: the
  * capset is reported without npt_debug_init having run, and there is no
  * point in the process where the answers are known to be settled. */
+static long
+npt_capset_override(const char *name)
+{
+#ifdef ENABLE_NEPTUNE_CAPSET_OVERRIDES
+   return debug_get_num_option(name, -1);
+#else
+   if (getenv(name))
+      npt_log("capset: %s ignored, this build reads no overrides", name);
+   return -1;
+#endif
+}
+
 long
 npt_capset_d3d12_override(void)
 {
-   return debug_get_num_option("NPT_CAPSET_D3D12", -1);
+   return npt_capset_override("NPT_CAPSET_D3D12");
 }
 
 long
 npt_capset_caps_override(void)
 {
-   return debug_get_num_option("NPT_CAPSET_CAPS", -1);
+   return npt_capset_override("NPT_CAPSET_CAPS");
 }
 
 void
