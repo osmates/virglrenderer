@@ -383,8 +383,8 @@ npt_ring_submit_cmd(struct npt_ring *ring,
 #if defined(__APPLE__)
 /* A lone ring is on the frame's critical path.  The rings of a context with
  * more run level with the vCPU threads.  Every D3D12 context has two, its
- * own and the gate ring, and UTILITY's timer slack made their relax sleeps
- * and parks end milliseconds late: a 1 ms park woke 2 to 5 ms late. */
+ * own and the gate ring, and at UTILITY their relax sleeps and parks woke
+ * late under load: a 1 ms sleep up to 9 ms, against 0.6 at USER_INITIATED. */
 qos_class_t
 npt_ring_qos_class(bool multi_ring)
 {
