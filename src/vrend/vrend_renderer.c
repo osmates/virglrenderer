@@ -107,9 +107,10 @@ enum vrend_fence_type {
    VREND_FENCE_GL,
    /* EGL_ANDROID_native_fence_sync, whose fd is exported to the client */
    VREND_FENCE_EGL_NATIVE,
-   /* EGL_KHR_fence_sync, which the sync thread waits on outside of any GL
-    * call: ANGLE holds its share group lock across glClientWaitSync, which
-    * stalls every other context until the fence signals. */
+   /* EGL_KHR_fence_sync, with thread sync: ANGLE holds its share group lock
+    * across glClientWaitSync, which stalls every other context until the
+    * fence signals, and takes none in eglClientWaitSyncKHR without the flush
+    * bit. */
    VREND_FENCE_EGL_SYNC,
 };
 
@@ -8066,7 +8067,8 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
 #ifdef HAVE_EPOXY_EGL_H
    if (virgl_egl_supports_fences(egl))
       vrend_state.fence_type = VREND_FENCE_EGL_NATIVE;
-   else if (vrend_state.sync_thread && virgl_egl_supports_fence_sync(egl))
+   /* not sync_thread: a reset starts the thread again if it failed here */
+   else if (vrend_state.use_thread_sync && virgl_egl_supports_fence_sync(egl))
       vrend_state.fence_type = VREND_FENCE_EGL_SYNC;
 #endif
 
