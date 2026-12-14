@@ -983,16 +983,15 @@ void virgl_egl_fence_destroy(struct virgl_egl *egl, EGLSyncKHR fence) {
    eglDestroySyncKHR(egl->egl_display, fence);
 }
 
-static bool client_wait_fence(struct virgl_egl *egl, EGLSyncKHR fence, bool blocking)
+static bool client_wait_fence(struct virgl_egl *egl, EGLSyncKHR fence, uint64_t timeout_ns)
 {
-   EGLint egl_result = eglClientWaitSyncKHR(egl->egl_display, fence, 0,
-                                            blocking ? EGL_FOREVER_KHR : 0);
+   EGLint egl_result = eglClientWaitSyncKHR(egl->egl_display, fence, 0, timeout_ns);
    if (egl_result == EGL_FALSE)
       virgl_warn("Wait sync failed\n");
    return egl_result != EGL_TIMEOUT_EXPIRED_KHR;
 }
 
-bool virgl_egl_client_wait_fence(struct virgl_egl *egl, EGLSyncKHR fence, bool blocking)
+bool virgl_egl_client_wait_fence(struct virgl_egl *egl, EGLSyncKHR fence, uint64_t timeout_ns)
 {
 #ifndef _WIN32
    /* attempt to poll the native fence fd instead of eglClientWaitSyncKHR() to
@@ -1000,7 +999,7 @@ bool virgl_egl_client_wait_fence(struct virgl_egl *egl, EGLSyncKHR fence, bool b
     */
    int fd = -1;
    if (!virgl_egl_export_fence(egl, fence, &fd)) {
-      return client_wait_fence(egl, fence, blocking);
+      return client_wait_fence(egl, fence, timeout_ns);
    }
    assert(fd >= 0);
 
@@ -1010,7 +1009,7 @@ bool virgl_egl_client_wait_fence(struct virgl_egl *egl, EGLSyncKHR fence, bool b
       .events = POLLIN,
    };
    do {
-      ret = poll(&pfd, 1, blocking ? -1 : 0);
+      ret = poll(&pfd, 1, timeout_ns / 1000000);
       if (ret > 0 && (pfd.revents & (POLLERR | POLLNVAL))) {
          ret = -1;
          break;
@@ -1022,7 +1021,7 @@ bool virgl_egl_client_wait_fence(struct virgl_egl *egl, EGLSyncKHR fence, bool b
       virgl_warn("Wait sync failed\n");
    return ret != 0;
 #else
-   return client_wait_fence(egl, fence, blocking);
+   return client_wait_fence(egl, fence, timeout_ns);
 #endif
 }
 
