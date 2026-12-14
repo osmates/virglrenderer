@@ -425,6 +425,9 @@ endif
 
 if with_neptune
    conf_data.set('ENABLE_NEPTUNE', 1)
+   if get_option('capset-overrides')
+      conf_data.set('ENABLE_NEPTUNE_CAPSET_OVERRIDES', 1)
+   endif
 endif
 
 # The neptune D3D backend is dlopened by the render worker, not linked, so it

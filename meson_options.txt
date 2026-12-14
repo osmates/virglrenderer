@@ -60,6 +60,13 @@ option(
 )
 
 option(
+  'capset-overrides',
+  type : 'boolean',
+  value : false,
+  description : 'let NPT_CAPSET_D3D12 and NPT_CAPSET_CAPS replace the neptune capset\'s answers'
+)
+
+option(
   'vulkan-dload',
   type : 'boolean',
   value : true,

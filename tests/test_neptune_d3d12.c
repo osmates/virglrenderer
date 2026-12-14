@@ -153,12 +153,21 @@ test_capset_overrides_need_the_flag(void)
 
    const uint32_t probed = capset_caps(VIRGL_RENDERER_D3D12, fixture("NPT_TEST_BACKEND_D3D11"));
    unsetenv("NPT_CAPSET_D3D12");
+#ifdef ENABLE_NEPTUNE_CAPSET_OVERRIDES
    EXPECT(probed & D3D12);
+#else
+   /* Only a build with -Dcapset-overrides=true reads them. */
+   EXPECT(!(probed & D3D12));
+#endif
 
    setenv("NPT_CAPSET_CAPS", "0x22", 1);
    const uint32_t word = capset_caps(VIRGL_RENDERER_D3D12, fixture("NPT_TEST_BACKEND_D3D12"));
    unsetenv("NPT_CAPSET_CAPS");
+#ifdef ENABLE_NEPTUNE_CAPSET_OVERRIDES
    EXPECT(word == 0x22u);
+#else
+   EXPECT(word == capset_caps(VIRGL_RENDERER_D3D12, fixture("NPT_TEST_BACKEND_D3D12")));
+#endif
    return 1;
 }
 
