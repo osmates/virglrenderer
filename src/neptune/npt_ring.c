@@ -186,6 +186,7 @@ npt_ring_create(const struct npt_ring_layout *layout,
 
    /* Safe to call unconditionally; no-op when profiling is disabled. */
    npt_profile_register_ring(ring);
+   npt_context_add_dispatcher(ctx, &ring->decoder);
 
    return ring;
 
@@ -212,6 +213,7 @@ npt_ring_destroy(struct npt_ring *ring)
 
    assert(!ring->started);
    npt_profile_unregister_ring(ring);
+   npt_context_remove_dispatcher(ring->context, &ring->decoder);
    npt_cs_decoder_fini(&ring->decoder);
    npt_cs_encoder_fini(&ring->encoder);
    mtx_destroy(&ring->watch_mutex);

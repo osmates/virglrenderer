@@ -86,6 +86,7 @@ npt_override_ID3D12Fence_Signal(
 struct npt_dispatch_id3d12commandqueue_overrides
 npt_id3d12commandqueue_overrides = {
    .Signal = npt_override_ID3D12CommandQueue_Signal,
+   .ExecuteCommandLists = npt_override_ID3D12CommandQueue_ExecuteCommandLists,
 };
 
 struct npt_dispatch_id3d12fence_overrides npt_id3d12fence_overrides = {

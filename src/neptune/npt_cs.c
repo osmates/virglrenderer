@@ -69,6 +69,7 @@ npt_cs_decoder_fini(struct npt_cs_decoder *dec)
    if (pool->buffers)
       free(pool->buffers);
 
+   npt_lockset_fini(&dec->lockset);
    mtx_destroy(&dec->resource_mutex);
 }
 

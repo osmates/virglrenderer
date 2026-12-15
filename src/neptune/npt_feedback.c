@@ -335,9 +335,15 @@ npt_feedback_query_poll_one(struct npt_context *ctx,
       NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext_GetData,
                         npt_com_vtable(entry->host_ctx),
                         NPT_VTBL_ID3D11DeviceContext_GetData);
+   /* Another ring may be running a method of the context; the next poll
+    * tries again.  Not waiting, as that ring may be after this lock. */
+   struct npt_object_lock *lock;
+   if (!npt_context_try_lock_object(ctx, entry->host_ctx, &lock))
+      return false;
    HRESULT hr = get_data(entry->host_ctx, entry->host_obj,
                          scratch, entry->cookie,
                          /*D3D11_ASYNC_GETDATA_DONOTFLUSH=*/1);
+   npt_context_unlock_object(ctx, lock);
    if (hr != 0 /* S_OK */)
       return false;
 

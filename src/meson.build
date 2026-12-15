@@ -135,6 +135,7 @@ neptune_sources = [
    'neptune/npt_queue.c',
    'neptune/npt_renderer.c',
    'neptune/npt_resource.c',
+   'neptune/npt_serial.c',
    'neptune/npt_shared.c',
    'neptune/npt_ring.c',
    'neptune/npt_dispatch.c',
@@ -143,6 +144,7 @@ neptune_sources = [
    'neptune/npt_overrides_d3d12_device.c',
    'neptune/npt_overrides_d3d12_pipeline.c',
    'neptune/npt_overrides_d3d12_fence.c',
+   'neptune/npt_overrides_d3d12_list.c',
 ]
 
 drm_sources = [

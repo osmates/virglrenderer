@@ -263,6 +263,23 @@ struct npt_context {
     * results locally instead of round-tripping.  See npt_feedback. */
    struct npt_feedback_state feedback;
 
+   /* A released object or object lock is freed once every command that
+    * began before the release has ended, as those may have looked it up.
+    * A command records the epoch it began in (npt_cs_decoder.epoch). */
+   struct {
+      mtx_t mutex;
+      struct list_head pending;
+      struct list_head dispatchers;
+      _Atomic uint64_t epoch;
+      _Atomic uint32_t count;
+   } reclaim;
+
+   /* Locks made for objects not registered yet, keyed by IUnknown: a
+    * command list's, bound by the Create that made it, or a D3D11
+    * context's taken before the guest names it.  The identity the object
+    * registers as takes its lock from here.  Under object_mutex. */
+   struct hash_table *early_locks;
+
    bool cs_fatal_error;
    struct npt_cs_encoder encoder;
    struct npt_cs_decoder decoder;
@@ -285,6 +302,59 @@ npt_context_destroy(struct npt_context *ctx);
 
 bool
 npt_context_submit_cmd(struct npt_context *ctx, const void *buffer, size_t size);
+
+/* A decoder that dispatches commands, which a release waits for. */
+void
+npt_context_add_dispatcher(struct npt_context *ctx,
+                           struct npt_cs_decoder *dec);
+
+void
+npt_context_remove_dispatcher(struct npt_context *ctx,
+                              struct npt_cs_decoder *dec);
+
+typedef void (*npt_reclaim_fn)(struct npt_context *ctx, void *arg,
+                               uint64_t arg2);
+
+/* Runs fn(ctx, arg, arg2) once every command that began before this call
+ * has ended, here or at the end of the last one.  `now` leaves out the
+ * command on this thread, for a release that command does not use;
+ * without it fn never runs here, for a caller holding a context mutex or
+ * a lock fn frees. */
+void
+npt_context_defer(struct npt_context *ctx, npt_reclaim_fn fn, void *arg,
+                  uint64_t arg2, bool now);
+
+/* The lock of the object behind interface pointer `obj`, made when it has
+ * none.  `early` makes one for an object not registered yet.  Valid until
+ * the command being dispatched ends. */
+struct npt_object_lock *
+npt_context_object_lock(struct npt_context *ctx, void *obj, bool early);
+
+/* The object locks the command being dispatched on this thread holds,
+ * or NULL outside a command. */
+struct npt_lockset *
+npt_context_lockset(void);
+
+/* Holds the lock of the object behind `obj` until the command being
+ * dispatched on this thread ends. */
+void
+npt_context_hold_object(struct npt_context *ctx, void *obj);
+
+/* Locks the object behind `obj` unless another thread holds it, for a
+ * caller between commands or inside one.  False when it is busy; else
+ * *lock is for npt_context_unlock_object, NULL when there is nothing to
+ * undo. */
+bool
+npt_context_try_lock_object(struct npt_context *ctx, void *obj,
+                            struct npt_object_lock **lock);
+
+void
+npt_context_unlock_object(struct npt_context *ctx,
+                          struct npt_object_lock *lock);
+
+/* Drops a ref on `lock`, freeing it once no command can be using it. */
+void
+npt_context_unref_lock(struct npt_context *ctx, struct npt_object_lock *lock);
 
 /* Peek one command header, route to transport dispatch (group 0) or
  * the generated protocol dispatcher otherwise.  Shared by context and

@@ -132,6 +132,7 @@ if with_neptune
       ['test_neptune_async_create', 'test_neptune_async_create.c'],
       ['test_neptune_ring_qos', 'test_neptune_ring_qos.c'],
       ['test_neptune_resource', 'test_neptune_resource.c'],
+      ['test_neptune_serial', 'test_neptune_serial.c'],
    ]
 
    # Neptune init forks the render server, so point at the in-tree

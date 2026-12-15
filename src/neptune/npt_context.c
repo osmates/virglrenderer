@@ -225,6 +225,8 @@ npt_context_init_dispatch(struct npt_context *ctx)
    d->id3d12commandqueue_dispatch_overrides =
       &npt_id3d12commandqueue_overrides;
    d->id3d12fence_dispatch_overrides = &npt_id3d12fence_overrides;
+   d->id3d12graphicscommandlist_dispatch_overrides =
+      &npt_id3d12graphicscommandlist_overrides;
 }
 
 /* `id` is the guest-minted handle; `host_ptr` the host-library pointer
@@ -254,6 +256,8 @@ struct npt_identity {
    uint64_t *ids;
    uint32_t count;
    uint32_t cap;
+   /* Made on first use (npt_serial.h), with the identity's ref. */
+   struct npt_object_lock *lock;
 };
 
 /* The object behind an interface pointer, as COM defines it. */
@@ -289,6 +293,12 @@ npt_identity_add_locked(struct npt_context *ctx, void *unknown, uint64_t id)
          return;
       ident->unknown = unknown;
       ident->primary_id = id;
+      struct hash_entry *early =
+         _mesa_hash_table_search(ctx->early_locks, unknown);
+      if (early) {
+         ident->lock = early->data;
+         _mesa_hash_table_remove(ctx->early_locks, early);
+      }
       _mesa_hash_table_insert(ctx->identity_table, ident->unknown, ident);
    }
    if (ident->count == ident->cap) {
@@ -325,12 +335,22 @@ npt_identity_remove_locked(struct npt_context *ctx, const struct npt_object *e)
          _mesa_hash_table_search(ctx->identity_table, ident->unknown);
       if (entry)
          _mesa_hash_table_remove(ctx->identity_table, entry);
+      npt_context_unref_lock(ctx, ident->lock);
       free(ident->ids);
       free(ident);
       return;
    }
    if (ident->primary_id == e->id)
       ident->primary_id = ident->ids[0];
+}
+
+/* Caller holds object_mutex. */
+static struct npt_object_lock *
+npt_identity_lock_locked(struct npt_identity *ident)
+{
+   if (!ident->lock)
+      ident->lock = npt_object_lock_create();
+   return ident->lock;
 }
 
 static uint64_t
@@ -781,13 +801,15 @@ npt_context_unregister_locked(struct npt_context *ctx, struct hash_entry *entry)
 {
    struct npt_object *e = entry->data;
    const uint64_t id = e->id;
+   /* Invalidate this id's slot in every decoder's lookup cache before
+    * the id can be reused by a new object, and before the identity's
+    * lock is retired: a command that sees the retire sees the slot
+    * stale. */
+   atomic_fetch_add_explicit(&ctx->object_gen[npt_lookup_cache_slot(id)],
+                             1, memory_order_release);
    npt_identity_remove_locked(ctx, e);
    free(e);
    _mesa_hash_table_remove(ctx->object_table, entry);
-   /* Invalidate this id's slot in every decoder's lookup cache before
-    * the id can be reused by a new object. */
-   atomic_fetch_add_explicit(&ctx->object_gen[npt_lookup_cache_slot(id)],
-                             1, memory_order_release);
 }
 
 void
@@ -855,7 +877,8 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
                                struct npt_cs_decoder *dec,
                                uint64_t id,
                                npt_object_type expected,
-                               bool *miss)
+                               bool *miss,
+                               struct npt_object_lock **lock)
 {
    if (!id)
       return NULL;
@@ -874,9 +897,12 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
       ce = &dec->lookup_cache[slot];
       if (likely(ce->id == id && ce->gen == gen &&
                  npt_object_type_is_compatible((npt_object_type)ce->type,
-                                               expected))) {
+                                               expected) &&
+                 (!lock || ce->lock))) {
          if (npt_profile_enabled())
             npt_profile_record_lookup(0, false, 0);
+         if (lock)
+            *lock = ce->lock;
          return ce->host_ptr;
       }
    }
@@ -902,12 +928,21 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
       obj = NULL;
    const npt_object_type actual = obj ? obj->type : (npt_object_type)0;
    void *host_ptr = obj ? obj->host_ptr : NULL;
+   struct npt_object_lock *obj_lock = NULL;
+   if (lock && obj && obj->identity) {
+      struct npt_identity *ident =
+         npt_identity_find_locked(ctx, obj->identity);
+      obj_lock = ident ? npt_identity_lock_locked(ident) : NULL;
+   }
    mtx_unlock(&ctx->object_mutex);
+   if (lock)
+      *lock = obj_lock;
    if (obj && ce) {
       /* Stamp the generation read before the table lookup: an unregister
        * that raced it bumps past this value and the entry reads stale. */
       ce->id = id;
       ce->host_ptr = host_ptr;
+      ce->lock = obj_lock;
       ce->gen = gen;
       ce->type = (uint32_t)actual;
    }
@@ -922,7 +957,9 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
    if (likely(obj && npt_object_type_is_compatible(actual, expected)))
       return host_ptr;
 
-   if (obj) {
+   if (lock) {
+      /* Asked for the lock alone; the dispatch that follows reports. */
+   } else if (obj) {
       npt_log("object table: id 0x%016" PRIx64 " type mismatch "
               "(expected %u, registered %u)", id,
               (unsigned)expected, (unsigned)actual);
@@ -944,10 +981,21 @@ npt_context_lookup_object(struct npt_context *ctx,
                           npt_object_type expected)
 {
    bool miss = false;
-   void *obj = npt_context_lookup_object_impl(ctx, dec, id, expected, &miss);
+   void *obj = npt_context_lookup_object_impl(ctx, dec, id, expected, &miss,
+                                              NULL);
    if (miss && dec)
       npt_cs_decoder_set_fatal(dec);
    return obj;
+}
+
+static void
+npt_context_release_host(struct npt_context *ctx, void *obj, uint64_t guest_id)
+{
+   npt_com_release(obj);
+
+   /* Only after the host library dropped the heap, and with it the
+    * import: releasing the pin can complete a deferred munmap. */
+   npt_heap12_on_release_object(ctx, guest_id);
 }
 
 void
@@ -991,11 +1039,8 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
    if (!obj)
       return;
 
-   npt_com_release(obj);
-
-   /* Only after the host library dropped the heap, and with it the
-    * import: releasing the pin can complete a deferred munmap. */
-   npt_heap12_on_release_object(ctx, guest_id);
+   /* Another ring may be inside a call it looked this object up for. */
+   npt_context_defer(ctx, npt_context_release_host, obj, guest_id, true);
 }
 
 HRESULT
@@ -1052,7 +1097,7 @@ npt_cs_handle_lookup(struct npt_dispatch_context *dispatch,
    struct npt_context *ctx = npt_context_from_dispatch(dispatch);
    bool miss = false;
    void *obj = npt_context_lookup_object_impl(ctx, dispatch->decoder, id,
-                                              type, &miss);
+                                              type, &miss, NULL);
    if (miss)
       npt_cs_decoder_note_handle_miss(dispatch->decoder);
    return obj;
@@ -1089,6 +1134,295 @@ npt_cs_handle_register_failed_guest_id(struct npt_dispatch_context *dispatch,
       return;
    npt_context_register_failed_object(npt_context_from_dispatch(dispatch),
                                       guest_id);
+}
+
+/* ---------------------------------------------------------------------- */
+/* Reclaim after the commands that may use it                            */
+/* ---------------------------------------------------------------------- */
+
+struct npt_reclaim_item {
+   struct list_head head;
+   uint64_t epoch;
+   npt_reclaim_fn fn;
+   void *arg;
+   uint64_t arg2;
+};
+
+/* The decoder dispatching on this thread, which a release made inside its
+ * own command does not wait for. */
+static _Thread_local struct npt_cs_decoder *npt_current_decoder;
+
+static void
+npt_context_reclaim(struct npt_context *ctx, bool all);
+
+void
+npt_context_add_dispatcher(struct npt_context *ctx, struct npt_cs_decoder *dec)
+{
+   mtx_lock(&ctx->reclaim.mutex);
+   list_addtail(&dec->dispatcher, &ctx->reclaim.dispatchers);
+   mtx_unlock(&ctx->reclaim.mutex);
+}
+
+void
+npt_context_remove_dispatcher(struct npt_context *ctx,
+                              struct npt_cs_decoder *dec)
+{
+   mtx_lock(&ctx->reclaim.mutex);
+   list_del(&dec->dispatcher);
+   mtx_unlock(&ctx->reclaim.mutex);
+}
+
+/* The epoch of the oldest command running on a decoder other than `skip`,
+ * or UINT64_MAX.  The fence pairs with the one a command takes after
+ * recording its epoch: either this sees the epoch, or the command's
+ * lookups see the object gone. */
+static uint64_t
+npt_context_oldest_epoch(struct npt_context *ctx,
+                         const struct npt_cs_decoder *skip)
+{
+   uint64_t oldest = UINT64_MAX;
+   atomic_thread_fence(memory_order_seq_cst);
+   mtx_lock(&ctx->reclaim.mutex);
+   list_for_each_entry(struct npt_cs_decoder, dec, &ctx->reclaim.dispatchers,
+                       dispatcher) {
+      const uint64_t epoch =
+         atomic_load_explicit(&dec->epoch, memory_order_relaxed);
+      if (dec != skip && epoch && epoch < oldest)
+         oldest = epoch;
+   }
+   mtx_unlock(&ctx->reclaim.mutex);
+   return oldest;
+}
+
+void
+npt_context_defer(struct npt_context *ctx, npt_reclaim_fn fn, void *arg,
+                  uint64_t arg2, bool now)
+{
+   const uint64_t epoch =
+      atomic_fetch_add_explicit(&ctx->reclaim.epoch, 1,
+                                memory_order_seq_cst) + 1;
+   if (now && npt_context_oldest_epoch(ctx, npt_current_decoder) >= epoch) {
+      fn(ctx, arg, arg2);
+      return;
+   }
+
+   struct npt_reclaim_item *item = malloc(sizeof(*item));
+   if (!item) {
+      npt_log("reclaim: out of memory, a released object leaks");
+      return;
+   }
+   item->epoch = epoch;
+   item->fn = fn;
+   item->arg = arg;
+   item->arg2 = arg2;
+   mtx_lock(&ctx->reclaim.mutex);
+   list_addtail(&item->head, &ctx->reclaim.pending);
+   atomic_fetch_add_explicit(&ctx->reclaim.count, 1, memory_order_relaxed);
+   mtx_unlock(&ctx->reclaim.mutex);
+
+   /* The command this waits for may have ended before the item was
+    * queued, and read the count before it rose.  A command on this
+    * thread reclaims when it ends. */
+   if (now && !(npt_current_decoder &&
+                atomic_load_explicit(&npt_current_decoder->epoch,
+                                     memory_order_relaxed)))
+      npt_context_reclaim(ctx, false);
+}
+
+static bool
+npt_context_reclaim_pass(struct npt_context *ctx, uint64_t oldest);
+
+static void
+npt_context_reclaim(struct npt_context *ctx, bool all)
+{
+   /* What an item frees may queue more. */
+   do {
+      const uint64_t oldest =
+         all ? UINT64_MAX : npt_context_oldest_epoch(ctx, NULL);
+      if (!npt_context_reclaim_pass(ctx, oldest))
+         return;
+   } while (all);
+}
+
+static bool
+npt_context_reclaim_pass(struct npt_context *ctx, uint64_t oldest)
+{
+   struct list_head ready;
+   list_inithead(&ready);
+   mtx_lock(&ctx->reclaim.mutex);
+   list_for_each_entry_safe(struct npt_reclaim_item, item,
+                            &ctx->reclaim.pending, head) {
+      if (item->epoch > oldest)
+         continue;
+      list_del(&item->head);
+      list_addtail(&item->head, &ready);
+      atomic_fetch_sub_explicit(&ctx->reclaim.count, 1, memory_order_relaxed);
+   }
+   mtx_unlock(&ctx->reclaim.mutex);
+
+   const bool any = !list_is_empty(&ready);
+   list_for_each_entry_safe(struct npt_reclaim_item, item, &ready, head) {
+      list_del(&item->head);
+      item->fn(ctx, item->arg, item->arg2);
+      free(item);
+   }
+   return any;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Object locks                                                           */
+/* ---------------------------------------------------------------------- */
+
+static void
+npt_context_free_lock(struct npt_context *ctx, void *arg, uint64_t arg2)
+{
+   (void)arg2;
+   struct npt_object_lock *lock = arg;
+   struct npt_object_lock *allocator = lock->allocator;
+   npt_object_lock_destroy(lock);
+   npt_context_unref_lock(ctx, allocator);
+}
+
+void
+npt_context_unref_lock(struct npt_context *ctx, struct npt_object_lock *lock)
+{
+   /* Never inline: the command on this thread may hold it. */
+   if (lock && npt_object_lock_unref(lock))
+      npt_context_defer(ctx, npt_context_free_lock, lock, 0, false);
+}
+
+/* `ref` keeps the lock for a caller outside any command, whom the reclaim
+ * does not wait for. */
+static struct npt_object_lock *
+npt_context_find_lock(struct npt_context *ctx, void *obj, bool early, bool ref)
+{
+   if (!obj)
+      return NULL;
+   void *unknown = npt_object_identity_of(obj);
+   struct npt_object_lock *lock = NULL;
+   mtx_lock(&ctx->object_mutex);
+   struct npt_identity *ident = npt_identity_find_locked(ctx, unknown);
+   if (ident) {
+      lock = npt_identity_lock_locked(ident);
+   } else if (early) {
+      struct hash_entry *entry =
+         _mesa_hash_table_search(ctx->early_locks, unknown);
+      if (entry) {
+         lock = entry->data;
+      } else {
+         lock = npt_object_lock_create();
+         if (lock)
+            _mesa_hash_table_insert(ctx->early_locks, unknown, lock);
+      }
+   }
+   if (lock && ref)
+      npt_object_lock_ref(lock);
+   mtx_unlock(&ctx->object_mutex);
+   return lock;
+}
+
+struct npt_object_lock *
+npt_context_object_lock(struct npt_context *ctx, void *obj, bool early)
+{
+   return npt_context_find_lock(ctx, obj, early, false);
+}
+
+struct npt_lockset *
+npt_context_lockset(void)
+{
+   return npt_current_decoder ? &npt_current_decoder->lockset : NULL;
+}
+
+void
+npt_context_hold_object(struct npt_context *ctx, void *obj)
+{
+   struct npt_lockset *set = npt_context_lockset();
+   if (set)
+      npt_lockset_add(set, npt_context_object_lock(ctx, obj, true));
+}
+
+bool
+npt_context_try_lock_object(struct npt_context *ctx, void *obj,
+                            struct npt_object_lock **out)
+{
+   *out = NULL;
+   struct npt_object_lock *lock = npt_context_find_lock(ctx, obj, true, true);
+   if (!lock)
+      return true;
+   struct npt_lockset *set = npt_context_lockset();
+   if (set && npt_lockset_holds(set, lock)) {
+      npt_context_unref_lock(ctx, lock);
+      return true;
+   }
+   if (mtx_trylock(&lock->mutex) != thrd_success) {
+      npt_context_unref_lock(ctx, lock);
+      return false;
+   }
+   *out = lock;
+   return true;
+}
+
+void
+npt_context_unlock_object(struct npt_context *ctx,
+                          struct npt_object_lock *lock)
+{
+   if (!lock)
+      return;
+   mtx_unlock(&lock->mutex);
+   npt_context_unref_lock(ctx, lock);
+}
+
+/* The commands that run a method of an object the host library does not
+ * make free-threaded, by the interface that declares it. */
+static bool
+npt_interface_serialized(uint16_t iface, bool *list)
+{
+   switch (iface) {
+   case NPT_IFACE_ID_ID3D12CommandList:
+   case NPT_IFACE_ID_ID3D12GraphicsCommandList:
+   case NPT_IFACE_ID_ID3D12GraphicsCommandList1:
+   case NPT_IFACE_ID_ID3D12GraphicsCommandList2:
+   case NPT_IFACE_ID_ID3D12GraphicsCommandList3:
+   case NPT_IFACE_ID_ID3D12GraphicsCommandList4:
+   case NPT_IFACE_ID_ID3D12GraphicsCommandList5:
+   case NPT_IFACE_ID_ID3D12GraphicsCommandList6:
+   case NPT_IFACE_ID_ID3D12GraphicsCommandList7:
+   case NPT_IFACE_ID_ID3D12GraphicsCommandList8:
+   case NPT_IFACE_ID_ID3D12GraphicsCommandList9:
+   case NPT_IFACE_ID_ID3D12GraphicsCommandList10:
+      *list = true;
+      return true;
+   case NPT_IFACE_ID_ID3D12CommandAllocator:
+   case NPT_IFACE_ID_ID3D11DeviceContext:
+   case NPT_IFACE_ID_ID3D11DeviceContext1:
+   case NPT_IFACE_ID_ID3D11DeviceContext2:
+   case NPT_IFACE_ID_ID3D11DeviceContext3:
+   case NPT_IFACE_ID_ID3D11DeviceContext4:
+   case NPT_IFACE_ID_ID3DUserDefinedAnnotation:
+      *list = false;
+      return true;
+   default:
+      return false;
+   }
+}
+
+static void
+npt_context_hold_self(struct npt_context *ctx, struct npt_cs_decoder *dec,
+                      const struct npt_command_header *hdr)
+{
+   const uint16_t iface = (hdr->cmd_type >> 8) & 0xFFFFu;
+   bool list = false;
+   if (!npt_interface_serialized(iface, &list))
+      return;
+   /* A miss is the generated dispatch's to report. */
+   bool miss = false;
+   struct npt_object_lock *lock = NULL;
+   npt_context_lookup_object_impl(ctx, dec, hdr->object_id,
+                                  (npt_object_type)iface, &miss, &lock);
+   if (list)
+      npt_lockset_add_list(&dec->lockset, lock);
+   else
+      npt_lockset_add(&dec->lockset, lock);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1256,6 +1590,16 @@ npt_context_create(uint32_t ctx_id,
       goto err_deferred_mutex;
    list_inithead(&ctx->deferred_releases);
 
+   if (mtx_init(&ctx->reclaim.mutex, mtx_plain) != thrd_success)
+      goto err_reclaim_mutex;
+   list_inithead(&ctx->reclaim.pending);
+   list_inithead(&ctx->reclaim.dispatchers);
+   atomic_init(&ctx->reclaim.epoch, 1);
+   atomic_init(&ctx->reclaim.count, 0);
+   ctx->early_locks = _mesa_pointer_hash_table_create(NULL);
+   if (!ctx->early_locks)
+      goto err_early_locks;
+
    ctx->object_table =
       _mesa_hash_table_create(NULL, hash_uint64, equal_uint64);
    if (!ctx->object_table)
@@ -1269,6 +1613,7 @@ npt_context_create(uint32_t ctx_id,
 
    if (npt_cs_decoder_init(&ctx->decoder, &ctx->cs_fatal_error))
       goto err_decoder;
+   npt_context_add_dispatcher(ctx, &ctx->decoder);
 
    npt_feedback_init(ctx);
 
@@ -1288,6 +1633,10 @@ err_encoder:
 err_identity_table:
    _mesa_hash_table_destroy(ctx->object_table, NULL);
 err_object_table:
+   _mesa_hash_table_destroy(ctx->early_locks, NULL);
+err_early_locks:
+   mtx_destroy(&ctx->reclaim.mutex);
+err_reclaim_mutex:
    mtx_destroy(&ctx->deferred_mutex);
 err_deferred_mutex:
    cnd_destroy(&ctx->async_create.cond);
@@ -1363,6 +1712,9 @@ npt_context_destroy(struct npt_context *ctx)
    free(ctx->destroyed_ring_ids);
    mtx_destroy(&ctx->deferred_mutex);
 
+   /* No ring is left to be inside a command. */
+   npt_context_reclaim(ctx, true);
+
    npt_async_create_fini(ctx);
 
    /* Guests are expected to release every COM object before context
@@ -1373,17 +1725,23 @@ npt_context_destroy(struct npt_context *ctx)
    _mesa_hash_table_destroy(ctx->object_table, NULL);
    hash_table_foreach(ctx->identity_table, entry) {
       struct npt_identity *ident = entry->data;
+      npt_context_unref_lock(ctx, ident->lock);
       free(ident->ids);
       free(ident);
    }
    _mesa_hash_table_destroy(ctx->identity_table, NULL);
+   hash_table_foreach(ctx->early_locks, entry)
+      npt_context_unref_lock(ctx, entry->data);
+   _mesa_hash_table_destroy(ctx->early_locks, NULL);
    cnd_destroy(&ctx->async_create.cond);
    cnd_destroy(&ctx->object_cond);
    mtx_destroy(&ctx->object_mutex);
 
    npt_feedback_fini(ctx);
 
+   npt_context_remove_dispatcher(ctx, &ctx->decoder);
    npt_cs_decoder_fini(&ctx->decoder);
+   npt_context_reclaim(ctx, true);
    npt_cs_encoder_fini(&ctx->encoder);
 
    /* Before the resource table goes away, so a zombie held up only by
@@ -1417,6 +1775,7 @@ npt_context_destroy(struct npt_context *ctx)
    mtx_destroy(&ctx->wait_ring.mutex);
 
    mtx_destroy(&ctx->ring_mutex);
+   mtx_destroy(&ctx->reclaim.mutex);
 
    free(ctx->debug_name);
    free(ctx);
@@ -1632,11 +1991,11 @@ npt_context_wait_ring_seqno(struct npt_context *ctx,
 /* cmd_type groups: 0 = transport (consumer-defined), 1-3 = top-level,
  * 255 = COM.  Transport commands must be intercepted here; the
  * protocol's default dispatcher sets fatal on them. */
-bool
-npt_context_dispatch_one_command(struct npt_context *ctx,
-                                 struct npt_dispatch_context *dispatch,
-                                 struct npt_cs_decoder *dec,
-                                 struct npt_cs_encoder *enc)
+static bool
+npt_context_dispatch_locked(struct npt_context *ctx,
+                            struct npt_dispatch_context *dispatch,
+                            struct npt_cs_decoder *dec,
+                            struct npt_cs_encoder *enc)
 {
    struct npt_command_header peek;
    npt_cs_decoder_peek(dec, sizeof(peek), &peek, sizeof(peek));
@@ -1656,6 +2015,8 @@ npt_context_dispatch_one_command(struct npt_context *ctx,
       /* A matched transport handler may still set fatal; the common
        * tail check catches that. */
    } else {
+      if (group == 255)
+         npt_context_hold_self(ctx, dec, &peek);
       /* Generated dispatcher reads its own header. */
       npt_dispatch_command(dispatch);
       /* Event handles the decode substituted stay pinned for the
@@ -1664,6 +2025,38 @@ npt_context_dispatch_one_command(struct npt_context *ctx,
    }
 
    return !npt_cs_decoder_get_fatal(dec);
+}
+
+bool
+npt_context_dispatch_one_command(struct npt_context *ctx,
+                                 struct npt_dispatch_context *dispatch,
+                                 struct npt_cs_decoder *dec,
+                                 struct npt_cs_encoder *enc)
+{
+   const bool outermost = dec->dispatch_depth++ == 0;
+   if (outermost) {
+      atomic_store_explicit(&dec->epoch,
+                            atomic_load_explicit(&ctx->reclaim.epoch,
+                                                 memory_order_relaxed),
+                            memory_order_relaxed);
+      atomic_thread_fence(memory_order_seq_cst);
+   }
+   struct npt_cs_decoder *const caller = npt_current_decoder;
+   npt_current_decoder = dec;
+
+   const bool ok = npt_context_dispatch_locked(ctx, dispatch, dec, enc);
+
+   npt_lockset_release(&dec->lockset);
+   npt_current_decoder = caller;
+   if (outermost) {
+      atomic_store_explicit(&dec->epoch, 0, memory_order_release);
+      /* Pairs with the fence in npt_context_defer's second look. */
+      atomic_thread_fence(memory_order_seq_cst);
+      if (atomic_load_explicit(&ctx->reclaim.count, memory_order_relaxed))
+         npt_context_reclaim(ctx, false);
+   }
+   dec->dispatch_depth--;
+   return ok;
 }
 
 bool

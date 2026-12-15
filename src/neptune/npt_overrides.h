@@ -55,4 +55,19 @@ extern struct npt_dispatch_id3d12commandqueue_overrides
 extern struct npt_dispatch_id3d12fence_overrides
    npt_id3d12fence_overrides;
 
+/* Locks for the lists and allocators a call reaches beyond its own object
+ * (npt_overrides_d3d12_list.c). */
+extern struct npt_dispatch_id3d12graphicscommandlist_overrides
+   npt_id3d12graphicscommandlist_overrides;
+void
+npt_override_ID3D12CommandQueue_ExecuteCommandLists(
+   struct npt_dispatch_context *ctx,
+   struct npt_command_ID3D12CommandQueue_ExecuteCommandLists *args,
+   PFN_ID3D12CommandQueue_ExecuteCommandLists original);
+HRESULT
+npt_override_ID3D12Device_CreateCommandList(
+   struct npt_dispatch_context *ctx,
+   struct npt_command_ID3D12Device_CreateCommandList *args,
+   PFN_ID3D12Device_CreateCommandList original);
+
 #endif /* NPT_OVERRIDES_H */

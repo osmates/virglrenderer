@@ -14,6 +14,7 @@
 
 #include "npt_common.h"
 #include "npt_com.h"
+#include "npt_serial.h"
 
 #define NPT_CS_DECODER_TEMP_POOL_MAX_SIZE (1u * 1024 * 1024 * 1024)
 
@@ -199,6 +200,8 @@ struct npt_cs_decoder_saved_state {
 struct npt_cs_lookup_entry {
    uint64_t id;
    void *host_ptr;
+   /* The object's lock, filled by a lookup that serialises on it. */
+   struct npt_object_lock *lock;
    uint64_t gen;   /* the slot's npt_context.object_gen when filled */
    uint32_t type;
 };
@@ -219,6 +222,16 @@ struct npt_cs_decoder {
 
    struct npt_cs_decoder_saved_state saved_state;
    bool saved_state_valid;
+
+   /* Object locks held for the command being dispatched (npt_serial.h). */
+   struct npt_lockset lockset;
+   /* The context's reclaim epoch when the outermost command being
+    * dispatched began, 0 between commands: no object released after it
+    * began is freed until it ends. */
+   _Atomic uint64_t epoch;
+   uint32_t dispatch_depth;
+   /* In the context's list of decoders that dispatch. */
+   struct list_head dispatcher;
 
    /* Serialises destroy-vs-read on the bound SHM blob resource. */
    mtx_t resource_mutex;

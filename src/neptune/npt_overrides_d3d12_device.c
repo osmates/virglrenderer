@@ -112,4 +112,5 @@ struct npt_dispatch_id3d12device_overrides npt_id3d12device_overrides = {
       npt_override_ID3D12Device_CreateGraphicsPipelineState,
    .CreateComputePipelineState =
       npt_override_ID3D12Device_CreateComputePipelineState,
+   .CreateCommandList = npt_override_ID3D12Device_CreateCommandList,
 };
