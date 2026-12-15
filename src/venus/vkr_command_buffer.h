@@ -22,6 +22,8 @@ struct vkr_command_buffer {
 
    struct vkr_device *device;
 
+   bool primary;
+
    /* of the render pass it is in, 0 outside one */
    uint32_t subpasses_left;
 };

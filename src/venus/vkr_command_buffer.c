@@ -83,7 +83,8 @@ vkr_push_descriptors_fit(const struct vkr_pipeline_layout *layout,
 }
 
 static bool
-vkr_render_pass_begin_fits(const VkRenderPassBeginInfo *info)
+vkr_render_pass_begin_fits(const struct vkr_command_buffer *cmd,
+                           const VkRenderPassBeginInfo *info)
 {
    const struct vkr_render_pass *pass = vkr_render_pass_from_handle(info->renderPass);
    const struct vkr_framebuffer *fb = vkr_framebuffer_from_handle(info->framebuffer);
@@ -92,7 +93,8 @@ vkr_render_pass_begin_fits(const VkRenderPassBeginInfo *info)
    const VkRenderPassSampleLocationsBeginInfoEXT *locations = vkr_find_struct(
       info->pNext, VK_STRUCTURE_TYPE_RENDER_PASS_SAMPLE_LOCATIONS_BEGIN_INFO_EXT);
 
-   if (!pass || !fb || !pass->subpass_count)
+   /* A driver may play a secondary back into the pass its primary is in. */
+   if (!cmd->primary || !pass || !fb || !pass->subpass_count)
       return false;
 
    const uint32_t attachment_count = attachments && attachments->attachmentCount
@@ -190,6 +192,13 @@ vkr_dispatch_vkResetCommandPool(UNUSED struct vn_dispatch_context *dispatch,
 {
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vn_device_proc_table *vk = &dev->proc_table;
+   struct vkr_command_pool *pool = vkr_command_pool_from_handle(args->commandPool);
+
+   if (pool) {
+      list_for_each_entry (struct vkr_command_buffer, cmd, &pool->command_buffers,
+                           base.track_head)
+         cmd->subpasses_left = 0;
+   }
 
    vn_replace_vkResetCommandPool_args_handle(args);
    args->ret = vk->ResetCommandPool(args->device, args->commandPool, args->flags);
@@ -221,9 +230,12 @@ vkr_dispatch_vkAllocateCommandBuffers(struct vn_dispatch_context *dispatch,
       return;
    }
 
+   const bool primary = args->pAllocateInfo->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY;
    if (vkr_command_buffer_create_array(ctx, args, &arr) != VK_SUCCESS)
       return;
 
+   for (uint32_t i = 0; i < arr.count; i++)
+      ((struct vkr_command_buffer *)arr.objects[i])->primary = primary;
    vkr_command_buffer_add_array(ctx, dev, pool, &arr);
 }
 
@@ -250,6 +262,8 @@ vkr_dispatch_vkResetCommandBuffer(UNUSED struct vn_dispatch_context *dispatch,
 {
    struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
    struct vn_device_proc_table *vk = &cmd->device->proc_table;
+
+   cmd->subpasses_left = 0;
 
    vn_replace_vkResetCommandBuffer_args_handle(args);
    args->ret = vk->ResetCommandBuffer(args->commandBuffer, args->flags);
@@ -686,8 +700,9 @@ static void
 vkr_dispatch_vkCmdBeginRenderPass(struct vn_dispatch_context *dispatch,
                                   struct vn_command_vkCmdBeginRenderPass *args)
 {
-   VKR_CMD_REQUIRE(vkr_render_pass_begin_fits(args->pRenderPassBegin));
-   vkr_command_buffer_from_handle(args->commandBuffer)->subpasses_left =
+   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+   VKR_CMD_REQUIRE(vkr_render_pass_begin_fits(cmd, args->pRenderPassBegin));
+   cmd->subpasses_left =
       vkr_render_pass_from_handle(args->pRenderPassBegin->renderPass)->subpass_count;
    VKR_CMD_CALL(CmdBeginRenderPass, args, args->pRenderPassBegin, args->contents);
 }
@@ -716,6 +731,11 @@ static void
 vkr_dispatch_vkCmdExecuteCommands(struct vn_dispatch_context *dispatch,
                                   struct vn_command_vkCmdExecuteCommands *args)
 {
+   for (uint32_t i = 0; i < args->commandBufferCount; i++) {
+      const struct vkr_command_buffer *secondary =
+         vkr_command_buffer_from_handle(args->pCommandBuffers[i]);
+      VKR_CMD_REQUIRE(secondary && !secondary->primary);
+   }
    VKR_CMD_CALL(CmdExecuteCommands, args, args->commandBufferCount,
                 args->pCommandBuffers);
 }
@@ -740,8 +760,9 @@ static void
 vkr_dispatch_vkCmdBeginRenderPass2(struct vn_dispatch_context *dispatch,
                                    struct vn_command_vkCmdBeginRenderPass2 *args)
 {
-   VKR_CMD_REQUIRE(vkr_render_pass_begin_fits(args->pRenderPassBegin));
-   vkr_command_buffer_from_handle(args->commandBuffer)->subpasses_left =
+   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+   VKR_CMD_REQUIRE(vkr_render_pass_begin_fits(cmd, args->pRenderPassBegin));
+   cmd->subpasses_left =
       vkr_render_pass_from_handle(args->pRenderPassBegin->renderPass)->subpass_count;
    VKR_CMD_CALL(CmdBeginRenderPass2, args, args->pRenderPassBegin,
                 args->pSubpassBeginInfo);
