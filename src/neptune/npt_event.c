@@ -683,21 +683,28 @@ npt_event_replace_by_token(struct npt_dispatch_context *dispatch,
 
    struct npt_context *ctx = npt_context_from_dispatch(dispatch);
    const uint64_t token = (uint64_t)id;
-   if (!ctx || !ctx->event_proxies)
+   struct npt_event_proxy *pr = NULL;
+   if (ctx && ctx->event_proxies) {
+      mtx_lock(&ctx->event_mutex);
+      pr = lookup_locked(ctx, token);
+   }
+   /* A token with no proxy must not reach the backend as a NULL handle,
+    * which SetEventOnCompletion takes as "wait here until done". */
+   if (!pr) {
+      if (dispatch->decoder)
+         npt_cs_decoder_note_handle_miss(dispatch->decoder);
+      if (ctx && ctx->event_proxies)
+         mtx_unlock(&ctx->event_mutex);
       return NULL;
-
-   mtx_lock(&ctx->event_mutex);
-   struct npt_event_proxy *pr = lookup_locked(ctx, token);
-   void *ret = pr ? event_fd_signal_handle(&pr->proxy) : NULL;
-   if (pr) {
-      if (event_cmd_pins.count < NPT_EVENT_MAX_PINS_PER_CMD) {
-         pr->refcount++;
-         event_cmd_pins.pr[event_cmd_pins.count++] = pr;
-      } else {
-         /* No command carries this many event args; keep the handle
-          * usable but loudly unpinned rather than corrupt the list. */
-         npt_log("event: pin list overflow for token %" PRIu64, token);
-      }
+   }
+   void *ret = event_fd_signal_handle(&pr->proxy);
+   if (event_cmd_pins.count < NPT_EVENT_MAX_PINS_PER_CMD) {
+      pr->refcount++;
+      event_cmd_pins.pr[event_cmd_pins.count++] = pr;
+   } else {
+      /* No command carries this many event args; keep the handle
+       * usable but loudly unpinned rather than corrupt the list. */
+      npt_log("event: pin list overflow for token %" PRIu64, token);
    }
    mtx_unlock(&ctx->event_mutex);
    return ret;

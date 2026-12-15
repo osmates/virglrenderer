@@ -773,6 +773,16 @@ npt_async_create_fini(struct npt_context *ctx)
    }
 }
 
+/* The decoder dispatching on this thread, which a release made inside its
+ * own command does not wait for. */
+static _Thread_local struct npt_cs_decoder *npt_current_decoder;
+
+/* Longer than any legitimate cross-ring lag by orders of magnitude,
+ * shorter than the guest's GPU timeout, so a ring wedged on a
+ * registration that never comes drops the call before dxgkrnl declares
+ * the device hung. */
+#define NPT_AWAIT_BUDGET_NS (1000ull * 1000 * 1000)
+
 /* Caller holds object_mutex.  Wait (bounded) for `id` to be registered
  * by another ring: a use decoded here can only have been written after
  * the guest wrote the Create, so the Create is published on some ring
@@ -782,13 +792,13 @@ static struct npt_object *
 npt_context_await_object_locked(struct npt_context *ctx, uint64_t id)
 {
    const uint64_t slice_ns = 10ull * 1000 * 1000;
-   /* Longer than any legitimate cross-ring lag by orders of magnitude,
-    * shorter than the guest's GPU timeout, so a ring wedged on a
-    * registration that never comes drops the call before dxgkrnl
-    * declares the device hung. */
-   const uint64_t give_up_ns = 1000ull * 1000 * 1000;
+   const uint64_t give_up_ns = NPT_AWAIT_BUDGET_NS;
    uint64_t waited_ns = 0;
    const struct npt_ring *self = npt_ring_current();
+   /* The command's own budget, so a command naming many ids cannot wait
+    * for each in turn. */
+   uint64_t *budget =
+      npt_current_decoder ? &npt_current_decoder->await_budget_ns : NULL;
 
    ctx->object_waiters++;
    for (;;) {
@@ -798,15 +808,19 @@ npt_context_await_object_locked(struct npt_context *ctx, uint64_t id)
          ctx->object_waiters--;
          return entry ? entry->data : NULL;
       }
-      if (waited_ns >= give_up_ns) {
+      if (waited_ns >= give_up_ns || (budget && *budget == 0)) {
          ctx->object_waiters--;
          npt_log("object table: id 0x%016" PRIx64 " still unregistered "
                  "after %" PRIu64 " ms; giving up", id,
                  waited_ns / 1000000);
          return NULL;
       }
-      npt_cnd_wait_rel_ns(&ctx->object_cond, &ctx->object_mutex, slice_ns);
-      waited_ns += slice_ns;
+      const uint64_t slice =
+         budget && *budget < slice_ns ? *budget : slice_ns;
+      npt_cnd_wait_rel_ns(&ctx->object_cond, &ctx->object_mutex, slice);
+      waited_ns += slice;
+      if (budget)
+         *budget -= slice;
    }
 }
 
@@ -1201,6 +1215,8 @@ npt_cs_handle_register_failed_guest_id(struct npt_dispatch_context *dispatch,
 /* Reclaim after the commands that may use it                            */
 /* ---------------------------------------------------------------------- */
 
+#define NPT_RECLAIM_BACKLOG 4096u
+
 struct npt_reclaim_item {
    struct list_head head;
    uint64_t epoch;
@@ -1209,9 +1225,6 @@ struct npt_reclaim_item {
    uint64_t arg2;
 };
 
-/* The decoder dispatching on this thread, which a release made inside its
- * own command does not wait for. */
-static _Thread_local struct npt_cs_decoder *npt_current_decoder;
 
 static void
 npt_context_reclaim(struct npt_context *ctx, bool all);
@@ -1285,8 +1298,17 @@ npt_context_defer(struct npt_context *ctx, npt_reclaim_fn fn, void *arg,
    item->arg2 = arg2;
    mtx_lock(&ctx->reclaim.mutex);
    list_addtail(&item->head, &ctx->reclaim.pending);
-   atomic_fetch_add_explicit(&ctx->reclaim.count, 1, memory_order_relaxed);
+   const uint32_t pending =
+      atomic_fetch_add_explicit(&ctx->reclaim.count, 1,
+                                memory_order_relaxed) + 1;
+   /* Only a command that never ends holds this many back. */
+   const bool backlog = pending == NPT_RECLAIM_BACKLOG && !ctx->reclaim.warned;
+   if (backlog)
+      ctx->reclaim.warned = true;
    mtx_unlock(&ctx->reclaim.mutex);
+   if (backlog)
+      npt_log("reclaim: %u released objects wait for a command that has "
+              "not ended", pending);
 
    /* The command this waits for may have ended before the item was
     * queued, and read the count before it rose.  A command on this
@@ -2104,6 +2126,17 @@ npt_context_wait_ring_seqno(struct npt_context *ctx,
 {
    bool ok = true;
 
+   /* The wait has no end of its own and uses no object, so it holds no
+    * release back; what the command looks up after starts a new epoch.
+    * Not inside a stream a resource carries, which the epoch keeps. */
+   struct npt_cs_decoder *dec = npt_current_decoder;
+   const bool quiet =
+      dec && dec->dispatch_depth == 1 &&
+      atomic_load_explicit(&dec->epoch, memory_order_relaxed) &&
+      dec->lockset.count == 0;
+   if (quiet)
+      atomic_store_explicit(&dec->epoch, 0, memory_order_release);
+
    mtx_lock(&ctx->wait_ring.mutex);
    /* Release-store so the producer's lockless acquire-load in
     * on_ring_seqno_update sees this assignment before any subsequent
@@ -2120,6 +2153,13 @@ npt_context_wait_ring_seqno(struct npt_context *ctx,
                          memory_order_release);
    mtx_unlock(&ctx->wait_ring.mutex);
 
+   if (quiet) {
+      atomic_store_explicit(&dec->epoch,
+                            atomic_load_explicit(&ctx->reclaim.epoch,
+                                                 memory_order_relaxed),
+                            memory_order_relaxed);
+      atomic_thread_fence(memory_order_seq_cst);
+   }
    return ok;
 }
 
@@ -2173,6 +2213,7 @@ npt_context_dispatch_one_command(struct npt_context *ctx,
 {
    const bool outermost = dec->dispatch_depth++ == 0;
    if (outermost) {
+      dec->await_budget_ns = NPT_AWAIT_BUDGET_NS;
       atomic_store_explicit(&dec->epoch,
                             atomic_load_explicit(&ctx->reclaim.epoch,
                                                  memory_order_relaxed),

@@ -231,6 +231,9 @@ struct npt_cs_decoder {
    uint64_t self_id;
    void *self_ptr;
    uint32_t self_type;
+   /* Left of the wait a command may spend on ids no ring has registered
+    * yet, in ns. */
+   uint64_t await_budget_ns;
    /* The context's reclaim epoch when the outermost command being
     * dispatched began, 0 between commands: no object released after it
     * began is freed until it ends. */

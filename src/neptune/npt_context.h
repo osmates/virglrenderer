@@ -272,6 +272,8 @@ struct npt_context {
       struct list_head dispatchers;
       _Atomic uint64_t epoch;
       _Atomic uint32_t count;
+      /* The backlog was reported. */
+      bool warned;
    } reclaim;
 
    /* Locks made for objects not registered yet, keyed by IUnknown: a
