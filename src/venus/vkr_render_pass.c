@@ -15,6 +15,19 @@ vkr_attachment_fits(uint32_t attachment, uint32_t attachment_count)
 }
 
 static bool
+vkr_subpass_dependency_fits(uint32_t src_subpass,
+                            uint32_t dst_subpass,
+                            VkDependencyFlags flags,
+                            uint32_t subpass_count)
+{
+   const bool external = !(flags & VK_DEPENDENCY_VIEW_LOCAL_BIT);
+   return (src_subpass < subpass_count ||
+           (external && src_subpass == VK_SUBPASS_EXTERNAL)) &&
+          (dst_subpass < subpass_count ||
+           (external && dst_subpass == VK_SUBPASS_EXTERNAL));
+}
+
+static bool
 vkr_render_pass_info_fits(const struct vkr_device *dev,
                           const VkRenderPassCreateInfo *info)
 {
@@ -30,6 +43,13 @@ vkr_render_pass_info_fits(const struct vkr_device *dev,
                                   info->attachmentCount))
             return false;
       }
+   }
+
+   for (uint32_t i = 0; i < info->dependencyCount; i++) {
+      const VkSubpassDependency *dep = &info->pDependencies[i];
+      if (!vkr_subpass_dependency_fits(dep->srcSubpass, dep->dstSubpass,
+                                       dep->dependencyFlags, info->subpassCount))
+         return false;
    }
 
    const VkRenderPassMultiviewCreateInfo *multiview =
@@ -71,6 +91,13 @@ vkr_render_pass_info2_fits(const struct vkr_device *dev,
                                   info->attachmentCount))
             return false;
       }
+   }
+
+   for (uint32_t i = 0; i < info->dependencyCount; i++) {
+      const VkSubpassDependency2 *dep = &info->pDependencies[i];
+      if (!vkr_subpass_dependency_fits(dep->srcSubpass, dep->dstSubpass,
+                                       dep->dependencyFlags, info->subpassCount))
+         return false;
    }
 
    return info->subpassCount;

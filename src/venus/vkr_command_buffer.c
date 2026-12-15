@@ -146,6 +146,19 @@ vkr_clear_attachments_fit(const VkPhysicalDeviceLimits *limits,
    return true;
 }
 
+static bool
+vkr_clear_rects_fit(const VkPhysicalDeviceLimits *limits,
+                    const VkClearRect *rects,
+                    uint32_t count)
+{
+   for (uint32_t i = 0; i < count; i++) {
+      if (!vkr_range_fits(rects[i].baseArrayLayer, rects[i].layerCount,
+                          limits->maxFramebufferLayers))
+         return false;
+   }
+   return true;
+}
+
 static void
 vkr_dispatch_vkCreateCommandPool(struct vn_dispatch_context *dispatch,
                                  struct vn_command_vkCreateCommandPool *args)
@@ -541,10 +554,28 @@ static void
 vkr_dispatch_vkCmdClearAttachments(struct vn_dispatch_context *dispatch,
                                    struct vn_command_vkCmdClearAttachments *args)
 {
-   VKR_CMD_REQUIRE(vkr_clear_attachments_fit(vkr_cmd_limits(args->commandBuffer),
-                                             args->pAttachments, args->attachmentCount));
-   VKR_CMD_CALL(CmdClearAttachments, args, args->attachmentCount, args->pAttachments,
-                args->rectCount, args->pRects);
+   const VkPhysicalDeviceLimits *limits = vkr_cmd_limits(args->commandBuffer);
+   const struct vn_device_proc_table *vk =
+      &vkr_command_buffer_from_handle(args->commandBuffer)->device->proc_table;
+
+   VKR_CMD_REQUIRE(
+      vkr_clear_attachments_fit(limits, args->pAttachments, args->attachmentCount) &&
+      vkr_clear_rects_fit(limits, args->pRects, args->rectCount));
+
+   vn_replace_vkCmdClearAttachments_args_handle(args);
+
+   /* Drivers may keep an entry for every layer of the rects in one call. */
+   uint32_t count;
+   for (uint32_t i = 0; i < args->rectCount; i += count) {
+      const VkClearRect *rects = &args->pRects[i];
+      count = 1;
+      while (rects[0].layerCount <= 1 && count < limits->maxFramebufferLayers &&
+             count < args->rectCount - i && rects[count].layerCount <= 1)
+         count++;
+
+      vk->CmdClearAttachments(args->commandBuffer, args->attachmentCount,
+                              args->pAttachments, count, rects);
+   }
 }
 
 static void
