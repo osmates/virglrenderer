@@ -17,11 +17,18 @@
 
 static atomic_uint_fast64_t proxy_memory_held;
 static atomic_uint_fast64_t proxy_memory_limit;
+static atomic_uint_fast64_t proxy_memory_counted;
 
 void
 proxy_memory_set_limit(uint64_t limit)
 {
    atomic_store(&proxy_memory_limit, limit);
+}
+
+void
+proxy_memory_count(uint64_t bytes)
+{
+   atomic_store(&proxy_memory_counted, bytes);
 }
 
 uint64_t
@@ -33,7 +40,9 @@ proxy_memory_get_held(void)
 static bool
 proxy_memory_take(struct proxy_memory *mem, uint64_t size)
 {
-   const uint64_t limit = atomic_load(&proxy_memory_limit);
+   const uint64_t most = atomic_load(&proxy_memory_limit);
+   const uint64_t counted = atomic_load(&proxy_memory_counted);
+   const uint64_t limit = counted < most ? most - counted : 0;
    uint_fast64_t held = atomic_load(&proxy_memory_held);
    do {
       if (held > limit || size > limit - held)

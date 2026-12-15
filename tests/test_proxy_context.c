@@ -400,6 +400,34 @@ test_memory_sizes_are_bounded(void)
 }
 
 static int
+test_counted_memory_leaves_less(void)
+{
+   struct peer peer;
+   EXPECT(peer_start(&peer));
+   const int first = allocate(&peer, MB);
+   EXPECT(first >= 0);
+
+   EXPECT(proxy_renderer_count_memory(LIMIT - 2 * MB) == MB);
+   const int second = allocate(&peer, MB);
+   EXPECT(second >= 0);
+   EXPECT(allocate(&peer, 1) == -1);
+
+   /* past the limit it keeps what it holds */
+   EXPECT(proxy_renderer_count_memory(UINT64_MAX) == 2 * MB);
+   EXPECT(allocate(&peer, 1) == -1);
+
+   EXPECT(proxy_renderer_count_memory(0) == 2 * MB);
+   const int third = allocate(&peer, MB);
+   EXPECT(third >= 0);
+
+   close(first);
+   close(second);
+   close(third);
+   peer_stop(&peer);
+   return 1;
+}
+
+static int
 test_bad_memory_requests_end_the_channel(void)
 {
    for (int i = 0; i < 4; i++) {
@@ -867,6 +895,7 @@ main(void)
    RUN_TEST(test_sockets_in_flight_arrive_whole);
    RUN_TEST(test_fences_of_a_gone_context_fail);
    RUN_TEST(test_memory_sizes_are_bounded);
+   RUN_TEST(test_counted_memory_leaves_less);
    RUN_TEST(test_bad_memory_requests_end_the_channel);
    RUN_TEST(test_unread_memory_holds_up_no_one);
    RUN_TEST(test_blob_of_the_workers_memory);

@@ -27,10 +27,13 @@ proxy_renderer_fini(void);
 void
 proxy_renderer_reset(void);
 
-/* The shared memory all contexts hold together; 0 is the machine's physical
- * memory.  Set before the first context. */
+/* What all contexts may hold together; 0 is the machine's physical memory.
+ * Set before the first context. */
 void
 proxy_renderer_set_memory_limit(uint64_t limit);
+
+uint64_t
+proxy_renderer_count_memory(uint64_t bytes);
 
 size_t
 proxy_get_capset(uint32_t set, void *caps);
@@ -63,6 +66,12 @@ proxy_renderer_reset(void)
 static inline void
 proxy_renderer_set_memory_limit(UNUSED uint64_t limit)
 {
+}
+
+static inline uint64_t
+proxy_renderer_count_memory(UNUSED uint64_t bytes)
+{
+   return 0;
 }
 
 static inline size_t

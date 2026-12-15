@@ -606,10 +606,15 @@ int virgl_renderer_set_limits(const struct virgl_renderer_limits *limits)
    }
 #endif
    if (state.proxy_initialized) {
-      proxy_renderer_set_memory_limit(limits->shared_memory_bytes);
+      proxy_renderer_set_memory_limit(limits->context_memory_bytes);
       taken = true;
    }
    return taken ? 0 : EINVAL;
+}
+
+uint64_t virgl_renderer_count_context_memory(uint64_t bytes)
+{
+   return proxy_renderer_count_memory(bytes);
 }
 
 void virgl_renderer_set_d3d12_library(const char *path)

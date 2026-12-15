@@ -222,14 +222,20 @@ struct virgl_renderer_limits {
    /* one shader: the TGSI text it declares and the tokens it is parsed into */
    uint32_t shader_text_bytes;
    uint32_t shader_tokens;
-   /* Shared memory the render server's contexts hold together, on macOS. A
-    * context is refused more than that and goes on. 0 is the machine's
+   /* What the render server's contexts may hold together on macOS, in shared
+    * memory and in what virgl_renderer_count_context_memory says. A context is
+    * refused more shared memory than that and goes on. 0 is the machine's
     * physical memory. */
-   uint64_t shared_memory_bytes;
+   uint64_t context_memory_bytes;
 };
 
 /* For the commands submitted after it, until virgl_renderer_cleanup. */
 VIRGL_EXPORT int virgl_renderer_set_limits(const struct virgl_renderer_limits *limits);
+
+/* Counts bytes as what the render server's contexts hold besides shared memory,
+ * in place of the last count, and returns the shared memory they hold. From any
+ * thread. */
+VIRGL_EXPORT uint64_t virgl_renderer_count_context_memory(uint64_t bytes);
 
 VIRGL_EXPORT void virgl_renderer_poll(void); /* force fences */
 

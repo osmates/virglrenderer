@@ -33,6 +33,10 @@ proxy_memory_fini(struct proxy_memory *mem);
 void
 proxy_memory_set_limit(uint64_t limit);
 
+/* What they hold besides shared memory, which leaves less of the limit. */
+void
+proxy_memory_count(uint64_t bytes);
+
 uint64_t
 proxy_memory_get_held(void);
 

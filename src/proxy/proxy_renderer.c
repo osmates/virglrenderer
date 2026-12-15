@@ -54,6 +54,7 @@ proxy_renderer_fini(void)
       proxy_server_destroy(proxy_renderer.server);
 
    proxy_memory_set_limit(0);
+   proxy_memory_count(0);
    memset(&proxy_renderer, 0, sizeof(struct proxy_renderer));
 }
 
@@ -67,6 +68,13 @@ void
 proxy_renderer_set_memory_limit(uint64_t limit)
 {
    proxy_memory_set_limit(limit);
+}
+
+uint64_t
+proxy_renderer_count_memory(uint64_t bytes)
+{
+   proxy_memory_count(bytes);
+   return proxy_memory_get_held();
 }
 
 size_t
