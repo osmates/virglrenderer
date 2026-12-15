@@ -6,10 +6,24 @@
 #include "vkr_command_buffer.h"
 
 #include "vkr_command_buffer_gen.h"
+#include "vkr_descriptor_set.h"
+#include "vkr_physical_device.h"
+#include "vkr_pipeline.h"
+#include "vkr_query_pool.h"
+#include "vkr_render_pass.h"
 
 #ifdef __clang__
 #pragma clang diagnostic ignored "-Wgnu-zero-variadic-macro-arguments"
 #endif
+
+/* Drivers take these as given, and index their own arrays with them. */
+#define VKR_CMD_REQUIRE(cond)                                                            \
+   do {                                                                                  \
+      if (!(cond)) {                                                                     \
+         vkr_context_set_fatal(dispatch->data);                                          \
+         return;                                                                         \
+      }                                                                                  \
+   } while (0)
 
 #define VKR_CMD_CALL(cmd_name, args, ...)                                                \
    do {                                                                                  \
@@ -17,9 +31,120 @@
          vkr_command_buffer_from_handle(args->commandBuffer);                            \
       struct vn_device_proc_table *_vk = &_cmd->device->proc_table;                      \
                                                                                          \
+      VKR_CMD_REQUIRE(_vk->cmd_name);                                                    \
       vn_replace_vk##cmd_name##_args_handle(args);                                       \
       _vk->cmd_name(args->commandBuffer, ##__VA_ARGS__);                                 \
    } while (0)
+
+static inline const struct vkr_physical_device *
+vkr_cmd_physical_device(VkCommandBuffer handle)
+{
+   return vkr_command_buffer_from_handle(handle)->device->physical_device;
+}
+
+static inline const VkPhysicalDeviceLimits *
+vkr_cmd_limits(VkCommandBuffer handle)
+{
+   return &vkr_cmd_physical_device(handle)->properties.limits;
+}
+
+static bool
+vkr_descriptor_sets_fit(const struct vkr_pipeline_layout *layout,
+                        uint32_t first_set,
+                        uint32_t set_count,
+                        const VkDescriptorSet *handles,
+                        uint32_t offset_count)
+{
+   if (!layout || !vkr_range_fits(first_set, set_count, layout->set_count))
+      return false;
+
+   uint64_t needed = 0;
+   for (uint32_t i = 0; i < set_count; i++) {
+      const struct vkr_descriptor_layout *expected = layout->sets[first_set + i];
+      const struct vkr_descriptor_set *set = vkr_descriptor_set_from_handle(handles[i]);
+      if (!set || !expected)
+         continue;
+      if (!set->layout || set->layout->dynamic_count != expected->dynamic_count)
+         return false;
+      needed += expected->dynamic_count;
+   }
+   return needed <= offset_count;
+}
+
+static bool
+vkr_push_descriptors_fit(const struct vkr_pipeline_layout *layout,
+                         uint32_t set,
+                         const VkWriteDescriptorSet *writes,
+                         uint32_t write_count)
+{
+   return layout && set < layout->set_count && layout->sets[set] &&
+          layout->sets[set]->push &&
+          vkr_descriptor_writes_fit(layout->sets[set], writes, write_count);
+}
+
+static bool
+vkr_render_pass_begin_fits(const VkRenderPassBeginInfo *info)
+{
+   const struct vkr_render_pass *pass = vkr_render_pass_from_handle(info->renderPass);
+   const struct vkr_framebuffer *fb = vkr_framebuffer_from_handle(info->framebuffer);
+   const VkRenderPassAttachmentBeginInfo *attachments =
+      vkr_find_struct(info->pNext, VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO);
+   const VkRenderPassSampleLocationsBeginInfoEXT *locations = vkr_find_struct(
+      info->pNext, VK_STRUCTURE_TYPE_RENDER_PASS_SAMPLE_LOCATIONS_BEGIN_INFO_EXT);
+
+   if (!pass || !fb || !pass->subpass_count)
+      return false;
+
+   const uint32_t attachment_count = attachments && attachments->attachmentCount
+                                        ? attachments->attachmentCount
+                                        : fb->attachment_count;
+   if (attachment_count < pass->attachment_count)
+      return false;
+
+   for (uint32_t i = 0; locations && i < locations->attachmentInitialSampleLocationsCount;
+        i++) {
+      if (locations->pAttachmentInitialSampleLocations[i].attachmentIndex >=
+          pass->attachment_count)
+         return false;
+   }
+   return true;
+}
+
+static bool
+vkr_inheritance_fits(const VkPhysicalDeviceLimits *limits,
+                     const VkCommandBufferInheritanceInfo *info)
+{
+   const struct vkr_render_pass *pass = vkr_render_pass_from_handle(info->renderPass);
+   if (pass)
+      return info->subpass < pass->subpass_count;
+
+   const VkCommandBufferInheritanceRenderingInfo *rendering = vkr_find_struct(
+      info->pNext, VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO);
+   return (!rendering ||
+           rendering->colorAttachmentCount <= limits->maxColorAttachments) &&
+          vkr_rendering_locations_fit(
+             limits,
+             vkr_find_struct(info->pNext,
+                             VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO)) &&
+          vkr_rendering_input_indices_fit(
+             limits,
+             vkr_find_struct(info->pNext,
+                             VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO));
+}
+
+static bool
+vkr_clear_attachments_fit(const VkPhysicalDeviceLimits *limits,
+                          const VkClearAttachment *attachments,
+                          uint32_t count)
+{
+   for (uint32_t i = 0; i < count; i++) {
+      if ((attachments[i].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) &&
+          attachments[i].colorAttachment >= limits->maxColorAttachments &&
+          attachments[i].colorAttachment != VK_ATTACHMENT_UNUSED)
+         return false;
+   }
+   return true;
+}
 
 static void
 vkr_dispatch_vkCreateCommandPool(struct vn_dispatch_context *dispatch,
@@ -118,12 +243,19 @@ vkr_dispatch_vkResetCommandBuffer(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkBeginCommandBuffer(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkBeginCommandBuffer(struct vn_dispatch_context *dispatch,
                                   struct vn_command_vkBeginCommandBuffer *args)
 {
    TRACE_FUNC();
    struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
    struct vn_device_proc_table *vk = &cmd->device->proc_table;
+   const VkCommandBufferBeginInfo *info = args->pBeginInfo;
+
+   if ((info->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) &&
+       info->pInheritanceInfo)
+      VKR_CMD_REQUIRE(vkr_inheritance_fits(vkr_cmd_limits(args->commandBuffer),
+                                           info->pInheritanceInfo));
+   cmd->subpasses_left = 0;
 
    vn_replace_vkBeginCommandBuffer_args_handle(args);
    args->ret = vk->BeginCommandBuffer(args->commandBuffer, args->pBeginInfo);
@@ -142,37 +274,43 @@ vkr_dispatch_vkEndCommandBuffer(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdBindPipeline(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdBindPipeline(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdBindPipeline *args)
 {
+   const struct vkr_pipeline *pipeline = vkr_pipeline_from_handle(args->pipeline);
+   VKR_CMD_REQUIRE(pipeline && !pipeline->graphics_library);
    VKR_CMD_CALL(CmdBindPipeline, args, args->pipelineBindPoint, args->pipeline);
 }
 
 static void
-vkr_dispatch_vkCmdSetViewport(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetViewport(struct vn_dispatch_context *dispatch,
                               struct vn_command_vkCmdSetViewport *args)
 {
+   VKR_CMD_REQUIRE(vkr_range_fits(args->firstViewport, args->viewportCount,
+                                  vkr_cmd_limits(args->commandBuffer)->maxViewports));
    VKR_CMD_CALL(CmdSetViewport, args, args->firstViewport, args->viewportCount,
                 args->pViewports);
 }
 
 static void
-vkr_dispatch_vkCmdSetScissor(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetScissor(struct vn_dispatch_context *dispatch,
                              struct vn_command_vkCmdSetScissor *args)
 {
+   VKR_CMD_REQUIRE(vkr_range_fits(args->firstScissor, args->scissorCount,
+                                  vkr_cmd_limits(args->commandBuffer)->maxViewports));
    VKR_CMD_CALL(CmdSetScissor, args, args->firstScissor, args->scissorCount,
                 args->pScissors);
 }
 
 static void
-vkr_dispatch_vkCmdSetLineWidth(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetLineWidth(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdSetLineWidth *args)
 {
    VKR_CMD_CALL(CmdSetLineWidth, args, args->lineWidth);
 }
 
 static void
-vkr_dispatch_vkCmdSetDepthBias(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetDepthBias(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdSetDepthBias *args)
 {
    VKR_CMD_CALL(CmdSetDepthBias, args, args->depthBiasConstantFactor,
@@ -180,66 +318,72 @@ vkr_dispatch_vkCmdSetDepthBias(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdSetBlendConstants(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetBlendConstants(struct vn_dispatch_context *dispatch,
                                     struct vn_command_vkCmdSetBlendConstants *args)
 {
    VKR_CMD_CALL(CmdSetBlendConstants, args, args->blendConstants);
 }
 
 static void
-vkr_dispatch_vkCmdSetDepthBounds(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetDepthBounds(struct vn_dispatch_context *dispatch,
                                  struct vn_command_vkCmdSetDepthBounds *args)
 {
    VKR_CMD_CALL(CmdSetDepthBounds, args, args->minDepthBounds, args->maxDepthBounds);
 }
 
 static void
-vkr_dispatch_vkCmdSetStencilCompareMask(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetStencilCompareMask(struct vn_dispatch_context *dispatch,
                                         struct vn_command_vkCmdSetStencilCompareMask *args)
 {
    VKR_CMD_CALL(CmdSetStencilCompareMask, args, args->faceMask, args->compareMask);
 }
 
 static void
-vkr_dispatch_vkCmdSetStencilWriteMask(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetStencilWriteMask(struct vn_dispatch_context *dispatch,
                                       struct vn_command_vkCmdSetStencilWriteMask *args)
 {
    VKR_CMD_CALL(CmdSetStencilWriteMask, args, args->faceMask, args->writeMask);
 }
 
 static void
-vkr_dispatch_vkCmdSetStencilReference(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetStencilReference(struct vn_dispatch_context *dispatch,
                                       struct vn_command_vkCmdSetStencilReference *args)
 {
    VKR_CMD_CALL(CmdSetStencilReference, args, args->faceMask, args->reference);
 }
 
 static void
-vkr_dispatch_vkCmdBindDescriptorSets(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdBindDescriptorSets(struct vn_dispatch_context *dispatch,
                                      struct vn_command_vkCmdBindDescriptorSets *args)
 {
+   VKR_CMD_REQUIRE(vkr_descriptor_sets_fit(
+      vkr_pipeline_layout_from_handle(args->layout), args->firstSet,
+      args->descriptorSetCount, args->pDescriptorSets, args->dynamicOffsetCount));
    VKR_CMD_CALL(CmdBindDescriptorSets, args, args->pipelineBindPoint, args->layout,
                 args->firstSet, args->descriptorSetCount, args->pDescriptorSets,
                 args->dynamicOffsetCount, args->pDynamicOffsets);
 }
 
 static void
-vkr_dispatch_vkCmdBindIndexBuffer(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdBindIndexBuffer(struct vn_dispatch_context *dispatch,
                                   struct vn_command_vkCmdBindIndexBuffer *args)
 {
    VKR_CMD_CALL(CmdBindIndexBuffer, args, args->buffer, args->offset, args->indexType);
 }
 
 static void
-vkr_dispatch_vkCmdBindVertexBuffers(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdBindVertexBuffers(struct vn_dispatch_context *dispatch,
                                     struct vn_command_vkCmdBindVertexBuffers *args)
 {
+   VKR_CMD_REQUIRE(
+      vkr_range_fits(args->firstBinding, args->bindingCount,
+                     vkr_cmd_limits(args->commandBuffer)->maxVertexInputBindings));
    VKR_CMD_CALL(CmdBindVertexBuffers, args, args->firstBinding, args->bindingCount,
                 args->pBuffers, args->pOffsets);
 }
 
 static void
-vkr_dispatch_vkCmdDraw(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdDraw(struct vn_dispatch_context *dispatch,
                        struct vn_command_vkCmdDraw *args)
 {
    VKR_CMD_CALL(CmdDraw, args, args->vertexCount, args->instanceCount, args->firstVertex,
@@ -247,7 +391,7 @@ vkr_dispatch_vkCmdDraw(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdDrawIndexed(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdDrawIndexed(struct vn_dispatch_context *dispatch,
                               struct vn_command_vkCmdDrawIndexed *args)
 {
    VKR_CMD_CALL(CmdDrawIndexed, args, args->indexCount, args->instanceCount,
@@ -255,7 +399,7 @@ vkr_dispatch_vkCmdDrawIndexed(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdDrawIndirect(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdDrawIndirect(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdDrawIndirect *args)
 {
    VKR_CMD_CALL(CmdDrawIndirect, args, args->buffer, args->offset, args->drawCount,
@@ -263,7 +407,7 @@ vkr_dispatch_vkCmdDrawIndirect(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdDrawIndexedIndirect(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdDrawIndexedIndirect(struct vn_dispatch_context *dispatch,
                                       struct vn_command_vkCmdDrawIndexedIndirect *args)
 {
    VKR_CMD_CALL(CmdDrawIndexedIndirect, args, args->buffer, args->offset, args->drawCount,
@@ -271,7 +415,7 @@ vkr_dispatch_vkCmdDrawIndexedIndirect(UNUSED struct vn_dispatch_context *dispatc
 }
 
 static void
-vkr_dispatch_vkCmdDispatch(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdDispatch(struct vn_dispatch_context *dispatch,
                            struct vn_command_vkCmdDispatch *args)
 {
    VKR_CMD_CALL(CmdDispatch, args, args->groupCountX, args->groupCountY,
@@ -279,14 +423,14 @@ vkr_dispatch_vkCmdDispatch(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdDispatchIndirect(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdDispatchIndirect(struct vn_dispatch_context *dispatch,
                                    struct vn_command_vkCmdDispatchIndirect *args)
 {
    VKR_CMD_CALL(CmdDispatchIndirect, args, args->buffer, args->offset);
 }
 
 static void
-vkr_dispatch_vkCmdCopyBuffer(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdCopyBuffer(struct vn_dispatch_context *dispatch,
                              struct vn_command_vkCmdCopyBuffer *args)
 {
    VKR_CMD_CALL(CmdCopyBuffer, args, args->srcBuffer, args->dstBuffer, args->regionCount,
@@ -294,14 +438,14 @@ vkr_dispatch_vkCmdCopyBuffer(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdCopyBuffer2(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdCopyBuffer2(struct vn_dispatch_context *dispatch,
                               struct vn_command_vkCmdCopyBuffer2 *args)
 {
    VKR_CMD_CALL(CmdCopyBuffer2, args, args->pCopyBufferInfo);
 }
 
 static void
-vkr_dispatch_vkCmdCopyImage(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdCopyImage(struct vn_dispatch_context *dispatch,
                             struct vn_command_vkCmdCopyImage *args)
 {
    VKR_CMD_CALL(CmdCopyImage, args, args->srcImage, args->srcImageLayout, args->dstImage,
@@ -309,14 +453,14 @@ vkr_dispatch_vkCmdCopyImage(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdCopyImage2(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdCopyImage2(struct vn_dispatch_context *dispatch,
                              struct vn_command_vkCmdCopyImage2 *args)
 {
    VKR_CMD_CALL(CmdCopyImage2, args, args->pCopyImageInfo);
 }
 
 static void
-vkr_dispatch_vkCmdBlitImage(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdBlitImage(struct vn_dispatch_context *dispatch,
                             struct vn_command_vkCmdBlitImage *args)
 {
    VKR_CMD_CALL(CmdBlitImage, args, args->srcImage, args->srcImageLayout, args->dstImage,
@@ -324,14 +468,14 @@ vkr_dispatch_vkCmdBlitImage(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdBlitImage2(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdBlitImage2(struct vn_dispatch_context *dispatch,
                              struct vn_command_vkCmdBlitImage2 *args)
 {
    VKR_CMD_CALL(CmdBlitImage2, args, args->pBlitImageInfo);
 }
 
 static void
-vkr_dispatch_vkCmdCopyBufferToImage(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdCopyBufferToImage(struct vn_dispatch_context *dispatch,
                                     struct vn_command_vkCmdCopyBufferToImage *args)
 {
    VKR_CMD_CALL(CmdCopyBufferToImage, args, args->srcBuffer, args->dstImage,
@@ -339,14 +483,14 @@ vkr_dispatch_vkCmdCopyBufferToImage(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdCopyBufferToImage2(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdCopyBufferToImage2(struct vn_dispatch_context *dispatch,
                                      struct vn_command_vkCmdCopyBufferToImage2 *args)
 {
    VKR_CMD_CALL(CmdCopyBufferToImage2, args, args->pCopyBufferToImageInfo);
 }
 
 static void
-vkr_dispatch_vkCmdCopyImageToBuffer(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdCopyImageToBuffer(struct vn_dispatch_context *dispatch,
                                     struct vn_command_vkCmdCopyImageToBuffer *args)
 {
    VKR_CMD_CALL(CmdCopyImageToBuffer, args, args->srcImage, args->srcImageLayout,
@@ -354,14 +498,14 @@ vkr_dispatch_vkCmdCopyImageToBuffer(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdCopyImageToBuffer2(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdCopyImageToBuffer2(struct vn_dispatch_context *dispatch,
                                      struct vn_command_vkCmdCopyImageToBuffer2 *args)
 {
    VKR_CMD_CALL(CmdCopyImageToBuffer2, args, args->pCopyImageToBufferInfo);
 }
 
 static void
-vkr_dispatch_vkCmdUpdateBuffer(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdUpdateBuffer(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdUpdateBuffer *args)
 {
    VKR_CMD_CALL(CmdUpdateBuffer, args, args->dstBuffer, args->dstOffset, args->dataSize,
@@ -369,7 +513,7 @@ vkr_dispatch_vkCmdUpdateBuffer(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdFillBuffer(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdFillBuffer(struct vn_dispatch_context *dispatch,
                              struct vn_command_vkCmdFillBuffer *args)
 {
    VKR_CMD_CALL(CmdFillBuffer, args, args->dstBuffer, args->dstOffset, args->size,
@@ -377,7 +521,7 @@ vkr_dispatch_vkCmdFillBuffer(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdClearColorImage(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdClearColorImage(struct vn_dispatch_context *dispatch,
                                   struct vn_command_vkCmdClearColorImage *args)
 {
    VKR_CMD_CALL(CmdClearColorImage, args, args->image, args->imageLayout, args->pColor,
@@ -386,7 +530,7 @@ vkr_dispatch_vkCmdClearColorImage(UNUSED struct vn_dispatch_context *dispatch,
 
 static void
 vkr_dispatch_vkCmdClearDepthStencilImage(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdClearDepthStencilImage *args)
 {
    VKR_CMD_CALL(CmdClearDepthStencilImage, args, args->image, args->imageLayout,
@@ -394,15 +538,17 @@ vkr_dispatch_vkCmdClearDepthStencilImage(
 }
 
 static void
-vkr_dispatch_vkCmdClearAttachments(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdClearAttachments(struct vn_dispatch_context *dispatch,
                                    struct vn_command_vkCmdClearAttachments *args)
 {
+   VKR_CMD_REQUIRE(vkr_clear_attachments_fit(vkr_cmd_limits(args->commandBuffer),
+                                             args->pAttachments, args->attachmentCount));
    VKR_CMD_CALL(CmdClearAttachments, args, args->attachmentCount, args->pAttachments,
                 args->rectCount, args->pRects);
 }
 
 static void
-vkr_dispatch_vkCmdResolveImage(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdResolveImage(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdResolveImage *args)
 {
    VKR_CMD_CALL(CmdResolveImage, args, args->srcImage, args->srcImageLayout,
@@ -410,28 +556,28 @@ vkr_dispatch_vkCmdResolveImage(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdResolveImage2(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdResolveImage2(struct vn_dispatch_context *dispatch,
                                 struct vn_command_vkCmdResolveImage2 *args)
 {
    VKR_CMD_CALL(CmdResolveImage2, args, args->pResolveImageInfo);
 }
 
 static void
-vkr_dispatch_vkCmdSetEvent(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetEvent(struct vn_dispatch_context *dispatch,
                            struct vn_command_vkCmdSetEvent *args)
 {
    VKR_CMD_CALL(CmdSetEvent, args, args->event, args->stageMask);
 }
 
 static void
-vkr_dispatch_vkCmdResetEvent(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdResetEvent(struct vn_dispatch_context *dispatch,
                              struct vn_command_vkCmdResetEvent *args)
 {
    VKR_CMD_CALL(CmdResetEvent, args, args->event, args->stageMask);
 }
 
 static void
-vkr_dispatch_vkCmdWaitEvents(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdWaitEvents(struct vn_dispatch_context *dispatch,
                              struct vn_command_vkCmdWaitEvents *args)
 {
    VKR_CMD_CALL(CmdWaitEvents, args, args->eventCount, args->pEvents, args->srcStageMask,
@@ -441,7 +587,7 @@ vkr_dispatch_vkCmdWaitEvents(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdPipelineBarrier(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdPipelineBarrier(struct vn_dispatch_context *dispatch,
                                   struct vn_command_vkCmdPipelineBarrier *args)
 {
    VKR_CMD_CALL(CmdPipelineBarrier, args, args->srcStageMask, args->dstStageMask,
@@ -451,75 +597,92 @@ vkr_dispatch_vkCmdPipelineBarrier(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdBeginQuery(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdBeginQuery(struct vn_dispatch_context *dispatch,
                              struct vn_command_vkCmdBeginQuery *args)
 {
+   VKR_CMD_REQUIRE(vkr_begun_query_fits(args->queryPool, args->query));
    VKR_CMD_CALL(CmdBeginQuery, args, args->queryPool, args->query, args->flags);
 }
 
 static void
-vkr_dispatch_vkCmdEndQuery(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdEndQuery(struct vn_dispatch_context *dispatch,
                            struct vn_command_vkCmdEndQuery *args)
 {
+   VKR_CMD_REQUIRE(vkr_begun_query_fits(args->queryPool, args->query));
    VKR_CMD_CALL(CmdEndQuery, args, args->queryPool, args->query);
 }
 
 static void
-vkr_dispatch_vkCmdResetQueryPool(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdResetQueryPool(struct vn_dispatch_context *dispatch,
                                  struct vn_command_vkCmdResetQueryPool *args)
 {
+   VKR_CMD_REQUIRE(vkr_queries_fit(args->queryPool, args->firstQuery, args->queryCount));
    VKR_CMD_CALL(CmdResetQueryPool, args, args->queryPool, args->firstQuery,
                 args->queryCount);
 }
 
 static void
-vkr_dispatch_vkCmdWriteTimestamp(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdWriteTimestamp(struct vn_dispatch_context *dispatch,
                                  struct vn_command_vkCmdWriteTimestamp *args)
 {
+   VKR_CMD_REQUIRE(vkr_timestamp_fits(args->queryPool, args->query));
    VKR_CMD_CALL(CmdWriteTimestamp, args, args->pipelineStage, args->queryPool,
                 args->query);
 }
 
 static void
-vkr_dispatch_vkCmdCopyQueryPoolResults(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdCopyQueryPoolResults(struct vn_dispatch_context *dispatch,
                                        struct vn_command_vkCmdCopyQueryPoolResults *args)
 {
+   VKR_CMD_REQUIRE(vkr_queries_fit(args->queryPool, args->firstQuery, args->queryCount));
    VKR_CMD_CALL(CmdCopyQueryPoolResults, args, args->queryPool, args->firstQuery,
                 args->queryCount, args->dstBuffer, args->dstOffset, args->stride,
                 args->flags);
 }
 
 static void
-vkr_dispatch_vkCmdPushConstants(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdPushConstants(struct vn_dispatch_context *dispatch,
                                 struct vn_command_vkCmdPushConstants *args)
 {
+   VKR_CMD_REQUIRE(
+      vkr_range_fits(args->offset, args->size,
+                     vkr_cmd_limits(args->commandBuffer)->maxPushConstantsSize));
    VKR_CMD_CALL(CmdPushConstants, args, args->layout, args->stageFlags, args->offset,
                 args->size, args->pValues);
 }
 
 static void
-vkr_dispatch_vkCmdBeginRenderPass(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdBeginRenderPass(struct vn_dispatch_context *dispatch,
                                   struct vn_command_vkCmdBeginRenderPass *args)
 {
+   VKR_CMD_REQUIRE(vkr_render_pass_begin_fits(args->pRenderPassBegin));
+   vkr_command_buffer_from_handle(args->commandBuffer)->subpasses_left =
+      vkr_render_pass_from_handle(args->pRenderPassBegin->renderPass)->subpass_count;
    VKR_CMD_CALL(CmdBeginRenderPass, args, args->pRenderPassBegin, args->contents);
 }
 
 static void
-vkr_dispatch_vkCmdNextSubpass(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdNextSubpass(struct vn_dispatch_context *dispatch,
                               struct vn_command_vkCmdNextSubpass *args)
 {
+   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+   VKR_CMD_REQUIRE(cmd->subpasses_left > 1);
+   cmd->subpasses_left--;
    VKR_CMD_CALL(CmdNextSubpass, args, args->contents);
 }
 
 static void
-vkr_dispatch_vkCmdEndRenderPass(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdEndRenderPass(struct vn_dispatch_context *dispatch,
                                 struct vn_command_vkCmdEndRenderPass *args)
 {
+   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+   VKR_CMD_REQUIRE(cmd->subpasses_left);
+   cmd->subpasses_left = 0;
    VKR_CMD_CALL(CmdEndRenderPass, args);
 }
 
 static void
-vkr_dispatch_vkCmdExecuteCommands(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdExecuteCommands(struct vn_dispatch_context *dispatch,
                                   struct vn_command_vkCmdExecuteCommands *args)
 {
    VKR_CMD_CALL(CmdExecuteCommands, args, args->commandBufferCount,
@@ -527,14 +690,14 @@ vkr_dispatch_vkCmdExecuteCommands(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdSetDeviceMask(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetDeviceMask(struct vn_dispatch_context *dispatch,
                                 struct vn_command_vkCmdSetDeviceMask *args)
 {
    VKR_CMD_CALL(CmdSetDeviceMask, args, args->deviceMask);
 }
 
 static void
-vkr_dispatch_vkCmdDispatchBase(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdDispatchBase(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdDispatchBase *args)
 {
    VKR_CMD_CALL(CmdDispatchBase, args, args->baseGroupX, args->baseGroupY,
@@ -543,29 +706,38 @@ vkr_dispatch_vkCmdDispatchBase(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdBeginRenderPass2(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdBeginRenderPass2(struct vn_dispatch_context *dispatch,
                                    struct vn_command_vkCmdBeginRenderPass2 *args)
 {
+   VKR_CMD_REQUIRE(vkr_render_pass_begin_fits(args->pRenderPassBegin));
+   vkr_command_buffer_from_handle(args->commandBuffer)->subpasses_left =
+      vkr_render_pass_from_handle(args->pRenderPassBegin->renderPass)->subpass_count;
    VKR_CMD_CALL(CmdBeginRenderPass2, args, args->pRenderPassBegin,
                 args->pSubpassBeginInfo);
 }
 
 static void
-vkr_dispatch_vkCmdNextSubpass2(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdNextSubpass2(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdNextSubpass2 *args)
 {
+   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+   VKR_CMD_REQUIRE(cmd->subpasses_left > 1);
+   cmd->subpasses_left--;
    VKR_CMD_CALL(CmdNextSubpass2, args, args->pSubpassBeginInfo, args->pSubpassEndInfo);
 }
 
 static void
-vkr_dispatch_vkCmdEndRenderPass2(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdEndRenderPass2(struct vn_dispatch_context *dispatch,
                                  struct vn_command_vkCmdEndRenderPass2 *args)
 {
+   struct vkr_command_buffer *cmd = vkr_command_buffer_from_handle(args->commandBuffer);
+   VKR_CMD_REQUIRE(cmd->subpasses_left);
+   cmd->subpasses_left = 0;
    VKR_CMD_CALL(CmdEndRenderPass2, args, args->pSubpassEndInfo);
 }
 
 static void
-vkr_dispatch_vkCmdDrawIndirectCount(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdDrawIndirectCount(struct vn_dispatch_context *dispatch,
                                     struct vn_command_vkCmdDrawIndirectCount *args)
 {
    VKR_CMD_CALL(CmdDrawIndirectCount, args, args->buffer, args->offset, args->countBuffer,
@@ -574,7 +746,7 @@ vkr_dispatch_vkCmdDrawIndirectCount(UNUSED struct vn_dispatch_context *dispatch,
 
 static void
 vkr_dispatch_vkCmdDrawIndexedIndirectCount(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdDrawIndexedIndirectCount *args)
 {
    VKR_CMD_CALL(CmdDrawIndexedIndirectCount, args, args->buffer, args->offset,
@@ -583,7 +755,7 @@ vkr_dispatch_vkCmdDrawIndexedIndirectCount(
 }
 
 static void
-vkr_dispatch_vkCmdSetLineStipple(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetLineStipple(struct vn_dispatch_context *dispatch,
                                  struct vn_command_vkCmdSetLineStipple *args)
 {
    VKR_CMD_CALL(CmdSetLineStipple, args, args->lineStippleFactor,
@@ -592,18 +764,24 @@ vkr_dispatch_vkCmdSetLineStipple(UNUSED struct vn_dispatch_context *dispatch,
 
 static void
 vkr_dispatch_vkCmdBindTransformFeedbackBuffersEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdBindTransformFeedbackBuffersEXT *args)
 {
+   VKR_CMD_REQUIRE(vkr_range_fits(
+      args->firstBinding, args->bindingCount,
+      vkr_cmd_physical_device(args->commandBuffer)->max_transform_feedback_buffers));
    VKR_CMD_CALL(CmdBindTransformFeedbackBuffersEXT, args, args->firstBinding,
                 args->bindingCount, args->pBuffers, args->pOffsets, args->pSizes);
 }
 
 static void
 vkr_dispatch_vkCmdBeginTransformFeedbackEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdBeginTransformFeedbackEXT *args)
 {
+   VKR_CMD_REQUIRE(vkr_range_fits(
+      args->firstCounterBuffer, args->counterBufferCount,
+      vkr_cmd_physical_device(args->commandBuffer)->max_transform_feedback_buffers));
    VKR_CMD_CALL(CmdBeginTransformFeedbackEXT, args, args->firstCounterBuffer,
                 args->counterBufferCount, args->pCounterBuffers,
                 args->pCounterBufferOffsets);
@@ -611,32 +789,43 @@ vkr_dispatch_vkCmdBeginTransformFeedbackEXT(
 
 static void
 vkr_dispatch_vkCmdEndTransformFeedbackEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdEndTransformFeedbackEXT *args)
 {
+   VKR_CMD_REQUIRE(vkr_range_fits(
+      args->firstCounterBuffer, args->counterBufferCount,
+      vkr_cmd_physical_device(args->commandBuffer)->max_transform_feedback_buffers));
    VKR_CMD_CALL(CmdEndTransformFeedbackEXT, args, args->firstCounterBuffer,
                 args->counterBufferCount, args->pCounterBuffers,
                 args->pCounterBufferOffsets);
 }
 
 static void
-vkr_dispatch_vkCmdBeginQueryIndexedEXT(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdBeginQueryIndexedEXT(struct vn_dispatch_context *dispatch,
                                        struct vn_command_vkCmdBeginQueryIndexedEXT *args)
 {
+   VKR_CMD_REQUIRE(
+      vkr_begun_query_fits(args->queryPool, args->query) &&
+      args->index <
+         vkr_cmd_physical_device(args->commandBuffer)->max_transform_feedback_streams);
    VKR_CMD_CALL(CmdBeginQueryIndexedEXT, args, args->queryPool, args->query, args->flags,
                 args->index);
 }
 
 static void
-vkr_dispatch_vkCmdEndQueryIndexedEXT(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdEndQueryIndexedEXT(struct vn_dispatch_context *dispatch,
                                      struct vn_command_vkCmdEndQueryIndexedEXT *args)
 {
+   VKR_CMD_REQUIRE(
+      vkr_begun_query_fits(args->queryPool, args->query) &&
+      args->index <
+         vkr_cmd_physical_device(args->commandBuffer)->max_transform_feedback_streams);
    VKR_CMD_CALL(CmdEndQueryIndexedEXT, args, args->queryPool, args->query, args->index);
 }
 
 static void
 vkr_dispatch_vkCmdDrawIndirectByteCountEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdDrawIndirectByteCountEXT *args)
 {
    VKR_CMD_CALL(CmdDrawIndirectByteCountEXT, args, args->instanceCount,
@@ -645,15 +834,18 @@ vkr_dispatch_vkCmdDrawIndirectByteCountEXT(
 }
 
 static void
-vkr_dispatch_vkCmdBindVertexBuffers2(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdBindVertexBuffers2(struct vn_dispatch_context *dispatch,
                                      struct vn_command_vkCmdBindVertexBuffers2 *args)
 {
+   VKR_CMD_REQUIRE(
+      vkr_range_fits(args->firstBinding, args->bindingCount,
+                     vkr_cmd_limits(args->commandBuffer)->maxVertexInputBindings));
    VKR_CMD_CALL(CmdBindVertexBuffers2, args, args->firstBinding, args->bindingCount,
                 args->pBuffers, args->pOffsets, args->pSizes, args->pStrides);
 }
 
 static void
-vkr_dispatch_vkCmdBindIndexBuffer2(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdBindIndexBuffer2(struct vn_dispatch_context *dispatch,
                                    struct vn_command_vkCmdBindIndexBuffer2 *args)
 {
    VKR_CMD_CALL(CmdBindIndexBuffer2, args, args->buffer, args->offset, args->size,
@@ -661,7 +853,7 @@ vkr_dispatch_vkCmdBindIndexBuffer2(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdSetCullMode(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetCullMode(struct vn_dispatch_context *dispatch,
                               struct vn_command_vkCmdSetCullMode *args)
 {
    VKR_CMD_CALL(CmdSetCullMode, args, args->cullMode);
@@ -669,56 +861,58 @@ vkr_dispatch_vkCmdSetCullMode(UNUSED struct vn_dispatch_context *dispatch,
 
 static void
 vkr_dispatch_vkCmdSetDepthBoundsTestEnable(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetDepthBoundsTestEnable *args)
 {
    VKR_CMD_CALL(CmdSetDepthBoundsTestEnable, args, args->depthBoundsTestEnable);
 }
 
 static void
-vkr_dispatch_vkCmdSetDepthCompareOp(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetDepthCompareOp(struct vn_dispatch_context *dispatch,
                                     struct vn_command_vkCmdSetDepthCompareOp *args)
 {
    VKR_CMD_CALL(CmdSetDepthCompareOp, args, args->depthCompareOp);
 }
 
 static void
-vkr_dispatch_vkCmdSetDepthTestEnable(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetDepthTestEnable(struct vn_dispatch_context *dispatch,
                                      struct vn_command_vkCmdSetDepthTestEnable *args)
 {
    VKR_CMD_CALL(CmdSetDepthTestEnable, args, args->depthTestEnable);
 }
 
 static void
-vkr_dispatch_vkCmdSetDepthWriteEnable(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetDepthWriteEnable(struct vn_dispatch_context *dispatch,
                                       struct vn_command_vkCmdSetDepthWriteEnable *args)
 {
    VKR_CMD_CALL(CmdSetDepthWriteEnable, args, args->depthWriteEnable);
 }
 
 static void
-vkr_dispatch_vkCmdSetFrontFace(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetFrontFace(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdSetFrontFace *args)
 {
    VKR_CMD_CALL(CmdSetFrontFace, args, args->frontFace);
 }
 
 static void
-vkr_dispatch_vkCmdSetPrimitiveTopology(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetPrimitiveTopology(struct vn_dispatch_context *dispatch,
                                        struct vn_command_vkCmdSetPrimitiveTopology *args)
 {
    VKR_CMD_CALL(CmdSetPrimitiveTopology, args, args->primitiveTopology);
 }
 
 static void
-vkr_dispatch_vkCmdSetScissorWithCount(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetScissorWithCount(struct vn_dispatch_context *dispatch,
                                       struct vn_command_vkCmdSetScissorWithCount *args)
 {
+   VKR_CMD_REQUIRE(args->scissorCount <=
+                   vkr_cmd_limits(args->commandBuffer)->maxViewports);
    VKR_CMD_CALL(CmdSetScissorWithCount, args, args->scissorCount, args->pScissors);
 }
 
 static void
-vkr_dispatch_vkCmdSetStencilOp(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetStencilOp(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdSetStencilOp *args)
 {
    VKR_CMD_CALL(CmdSetStencilOp, args, args->faceMask, args->failOp, args->passOp,
@@ -726,28 +920,30 @@ vkr_dispatch_vkCmdSetStencilOp(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdSetStencilTestEnable(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetStencilTestEnable(struct vn_dispatch_context *dispatch,
                                        struct vn_command_vkCmdSetStencilTestEnable *args)
 {
    VKR_CMD_CALL(CmdSetStencilTestEnable, args, args->stencilTestEnable);
 }
 
 static void
-vkr_dispatch_vkCmdSetViewportWithCount(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetViewportWithCount(struct vn_dispatch_context *dispatch,
                                        struct vn_command_vkCmdSetViewportWithCount *args)
 {
+   VKR_CMD_REQUIRE(args->viewportCount <=
+                   vkr_cmd_limits(args->commandBuffer)->maxViewports);
    VKR_CMD_CALL(CmdSetViewportWithCount, args, args->viewportCount, args->pViewports);
 }
 
 static void
-vkr_dispatch_vkCmdSetDepthBiasEnable(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetDepthBiasEnable(struct vn_dispatch_context *dispatch,
                                      struct vn_command_vkCmdSetDepthBiasEnable *args)
 {
    VKR_CMD_CALL(CmdSetDepthBiasEnable, args, args->depthBiasEnable);
 }
 
 static void
-vkr_dispatch_vkCmdSetLogicOpEXT(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetLogicOpEXT(struct vn_dispatch_context *dispatch,
                                 struct vn_command_vkCmdSetLogicOpEXT *args)
 {
    VKR_CMD_CALL(CmdSetLogicOpEXT, args, args->logicOp);
@@ -755,7 +951,7 @@ vkr_dispatch_vkCmdSetLogicOpEXT(UNUSED struct vn_dispatch_context *dispatch,
 
 static void
 vkr_dispatch_vkCmdSetPatchControlPointsEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetPatchControlPointsEXT *args)
 {
    VKR_CMD_CALL(CmdSetPatchControlPointsEXT, args, args->patchControlPoints);
@@ -763,7 +959,7 @@ vkr_dispatch_vkCmdSetPatchControlPointsEXT(
 
 static void
 vkr_dispatch_vkCmdSetPrimitiveRestartEnable(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetPrimitiveRestartEnable *args)
 {
    VKR_CMD_CALL(CmdSetPrimitiveRestartEnable, args, args->primitiveRestartEnable);
@@ -771,7 +967,7 @@ vkr_dispatch_vkCmdSetPrimitiveRestartEnable(
 
 static void
 vkr_dispatch_vkCmdSetRasterizerDiscardEnable(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetRasterizerDiscardEnable *args)
 {
    VKR_CMD_CALL(CmdSetRasterizerDiscardEnable, args, args->rasterizerDiscardEnable);
@@ -779,7 +975,7 @@ vkr_dispatch_vkCmdSetRasterizerDiscardEnable(
 
 static void
 vkr_dispatch_vkCmdBeginConditionalRenderingEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdBeginConditionalRenderingEXT *args)
 {
    VKR_CMD_CALL(CmdBeginConditionalRenderingEXT, args, args->pConditionalRenderingBegin);
@@ -787,49 +983,51 @@ vkr_dispatch_vkCmdBeginConditionalRenderingEXT(
 
 static void
 vkr_dispatch_vkCmdEndConditionalRenderingEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdEndConditionalRenderingEXT *args)
 {
    VKR_CMD_CALL(CmdEndConditionalRenderingEXT, args);
 }
 
 static void
-vkr_dispatch_vkCmdBeginRendering(UNUSED struct vn_dispatch_context *ctx,
+vkr_dispatch_vkCmdBeginRendering(struct vn_dispatch_context *dispatch,
                                  struct vn_command_vkCmdBeginRendering *args)
 {
+   VKR_CMD_REQUIRE(args->pRenderingInfo->colorAttachmentCount <=
+                   vkr_cmd_limits(args->commandBuffer)->maxColorAttachments);
    VKR_CMD_CALL(CmdBeginRendering, args, args->pRenderingInfo);
 }
 
 static void
-vkr_dispatch_vkCmdEndRendering(UNUSED struct vn_dispatch_context *ctx,
+vkr_dispatch_vkCmdEndRendering(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdEndRendering *args)
 {
    VKR_CMD_CALL(CmdEndRendering, args);
 }
 
 static void
-vkr_dispatch_vkCmdPipelineBarrier2(UNUSED struct vn_dispatch_context *ctx,
+vkr_dispatch_vkCmdPipelineBarrier2(struct vn_dispatch_context *dispatch,
                                    struct vn_command_vkCmdPipelineBarrier2 *args)
 {
    VKR_CMD_CALL(CmdPipelineBarrier2, args, args->pDependencyInfo);
 }
 
 static void
-vkr_dispatch_vkCmdResetEvent2(UNUSED struct vn_dispatch_context *ctx,
+vkr_dispatch_vkCmdResetEvent2(struct vn_dispatch_context *dispatch,
                               struct vn_command_vkCmdResetEvent2 *args)
 {
    VKR_CMD_CALL(CmdResetEvent2, args, args->event, args->stageMask);
 }
 
 static void
-vkr_dispatch_vkCmdSetEvent2(UNUSED struct vn_dispatch_context *ctx,
+vkr_dispatch_vkCmdSetEvent2(struct vn_dispatch_context *dispatch,
                             struct vn_command_vkCmdSetEvent2 *args)
 {
    VKR_CMD_CALL(CmdSetEvent2, args, args->event, args->pDependencyInfo);
 }
 
 static void
-vkr_dispatch_vkCmdWaitEvents2(UNUSED struct vn_dispatch_context *ctx,
+vkr_dispatch_vkCmdWaitEvents2(struct vn_dispatch_context *dispatch,
                               struct vn_command_vkCmdWaitEvents2 *args)
 {
    VKR_CMD_CALL(CmdWaitEvents2, args, args->eventCount, args->pEvents,
@@ -837,41 +1035,47 @@ vkr_dispatch_vkCmdWaitEvents2(UNUSED struct vn_dispatch_context *ctx,
 }
 
 static void
-vkr_dispatch_vkCmdWriteTimestamp2(UNUSED struct vn_dispatch_context *ctx,
+vkr_dispatch_vkCmdWriteTimestamp2(struct vn_dispatch_context *dispatch,
                                   struct vn_command_vkCmdWriteTimestamp2 *args)
 {
+   VKR_CMD_REQUIRE(vkr_timestamp_fits(args->queryPool, args->query));
    VKR_CMD_CALL(CmdWriteTimestamp2, args, args->stage, args->queryPool, args->query);
 }
 
 static void
-vkr_dispatch_vkCmdDrawMultiEXT(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdDrawMultiEXT(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdDrawMultiEXT *args)
 {
+   VKR_CMD_REQUIRE(args->pVertexInfo || !args->drawCount);
    /* The stride is the guest's array's; the decoded one is packed. */
    VKR_CMD_CALL(CmdDrawMultiEXT, args, args->drawCount, args->pVertexInfo,
                 args->instanceCount, args->firstInstance, sizeof(*args->pVertexInfo));
 }
 
 static void
-vkr_dispatch_vkCmdDrawMultiIndexedEXT(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdDrawMultiIndexedEXT(struct vn_dispatch_context *dispatch,
                                       struct vn_command_vkCmdDrawMultiIndexedEXT *args)
 {
+   VKR_CMD_REQUIRE(args->pIndexInfo || !args->drawCount);
    VKR_CMD_CALL(CmdDrawMultiIndexedEXT, args, args->drawCount, args->pIndexInfo,
                 args->instanceCount, args->firstInstance, sizeof(*args->pIndexInfo),
                 args->pVertexOffset);
 }
 
 static void
-vkr_dispatch_vkCmdPushDescriptorSet(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdPushDescriptorSet(struct vn_dispatch_context *dispatch,
                                     struct vn_command_vkCmdPushDescriptorSet *args)
 {
+   VKR_CMD_REQUIRE(vkr_push_descriptors_fit(vkr_pipeline_layout_from_handle(args->layout),
+                                            args->set, args->pDescriptorWrites,
+                                            args->descriptorWriteCount));
    VKR_CMD_CALL(CmdPushDescriptorSet, args, args->pipelineBindPoint, args->layout,
                 args->set, args->descriptorWriteCount, args->pDescriptorWrites);
 }
 
 static void
 vkr_dispatch_vkCmdSetColorWriteEnableEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetColorWriteEnableEXT *args)
 {
    VKR_CMD_CALL(CmdSetColorWriteEnableEXT, args, args->attachmentCount,
@@ -879,7 +1083,7 @@ vkr_dispatch_vkCmdSetColorWriteEnableEXT(
 }
 
 static void
-vkr_dispatch_vkCmdSetVertexInputEXT(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetVertexInputEXT(struct vn_dispatch_context *dispatch,
                                     struct vn_command_vkCmdSetVertexInputEXT *args)
 {
    VKR_CMD_CALL(CmdSetVertexInputEXT, args, args->vertexBindingDescriptionCount,
@@ -889,7 +1093,7 @@ vkr_dispatch_vkCmdSetVertexInputEXT(UNUSED struct vn_dispatch_context *dispatch,
 
 static void
 vkr_dispatch_vkCmdSetAlphaToCoverageEnableEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetAlphaToCoverageEnableEXT *args)
 {
    VKR_CMD_CALL(CmdSetAlphaToCoverageEnableEXT, args, args->alphaToCoverageEnable);
@@ -897,7 +1101,7 @@ vkr_dispatch_vkCmdSetAlphaToCoverageEnableEXT(
 
 static void
 vkr_dispatch_vkCmdSetAlphaToOneEnableEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetAlphaToOneEnableEXT *args)
 {
    VKR_CMD_CALL(CmdSetAlphaToOneEnableEXT, args, args->alphaToOneEnable);
@@ -905,42 +1109,54 @@ vkr_dispatch_vkCmdSetAlphaToOneEnableEXT(
 
 static void
 vkr_dispatch_vkCmdSetColorBlendAdvancedEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetColorBlendAdvancedEXT *args)
 {
+   VKR_CMD_REQUIRE(
+      vkr_range_fits(args->firstAttachment, args->attachmentCount,
+                     vkr_cmd_limits(args->commandBuffer)->maxColorAttachments));
    VKR_CMD_CALL(CmdSetColorBlendAdvancedEXT, args, args->firstAttachment,
                 args->attachmentCount, args->pColorBlendAdvanced);
 }
 
 static void
 vkr_dispatch_vkCmdSetColorBlendEnableEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetColorBlendEnableEXT *args)
 {
+   VKR_CMD_REQUIRE(
+      vkr_range_fits(args->firstAttachment, args->attachmentCount,
+                     vkr_cmd_limits(args->commandBuffer)->maxColorAttachments));
    VKR_CMD_CALL(CmdSetColorBlendEnableEXT, args, args->firstAttachment,
                 args->attachmentCount, args->pColorBlendEnables);
 }
 
 static void
 vkr_dispatch_vkCmdSetColorBlendEquationEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetColorBlendEquationEXT *args)
 {
+   VKR_CMD_REQUIRE(
+      vkr_range_fits(args->firstAttachment, args->attachmentCount,
+                     vkr_cmd_limits(args->commandBuffer)->maxColorAttachments));
    VKR_CMD_CALL(CmdSetColorBlendEquationEXT, args, args->firstAttachment,
                 args->attachmentCount, args->pColorBlendEquations);
 }
 
 static void
-vkr_dispatch_vkCmdSetColorWriteMaskEXT(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetColorWriteMaskEXT(struct vn_dispatch_context *dispatch,
                                        struct vn_command_vkCmdSetColorWriteMaskEXT *args)
 {
+   VKR_CMD_REQUIRE(
+      vkr_range_fits(args->firstAttachment, args->attachmentCount,
+                     vkr_cmd_limits(args->commandBuffer)->maxColorAttachments));
    VKR_CMD_CALL(CmdSetColorWriteMaskEXT, args, args->firstAttachment,
                 args->attachmentCount, args->pColorWriteMasks);
 }
 
 static void
 vkr_dispatch_vkCmdSetConservativeRasterizationModeEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetConservativeRasterizationModeEXT *args)
 {
    VKR_CMD_CALL(CmdSetConservativeRasterizationModeEXT, args,
@@ -949,14 +1165,14 @@ vkr_dispatch_vkCmdSetConservativeRasterizationModeEXT(
 
 static void
 vkr_dispatch_vkCmdSetDepthClampEnableEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetDepthClampEnableEXT *args)
 {
    VKR_CMD_CALL(CmdSetDepthClampEnableEXT, args, args->depthClampEnable);
 }
 
 static void
-vkr_dispatch_vkCmdSetDepthClipEnableEXT(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetDepthClipEnableEXT(struct vn_dispatch_context *dispatch,
                                         struct vn_command_vkCmdSetDepthClipEnableEXT *args)
 {
    VKR_CMD_CALL(CmdSetDepthClipEnableEXT, args, args->depthClipEnable);
@@ -964,7 +1180,7 @@ vkr_dispatch_vkCmdSetDepthClipEnableEXT(UNUSED struct vn_dispatch_context *dispa
 
 static void
 vkr_dispatch_vkCmdSetDepthClipNegativeOneToOneEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetDepthClipNegativeOneToOneEXT *args)
 {
    VKR_CMD_CALL(CmdSetDepthClipNegativeOneToOneEXT, args, args->negativeOneToOne);
@@ -972,7 +1188,7 @@ vkr_dispatch_vkCmdSetDepthClipNegativeOneToOneEXT(
 
 static void
 vkr_dispatch_vkCmdSetExtraPrimitiveOverestimationSizeEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetExtraPrimitiveOverestimationSizeEXT *args)
 {
    VKR_CMD_CALL(CmdSetExtraPrimitiveOverestimationSizeEXT, args,
@@ -981,7 +1197,7 @@ vkr_dispatch_vkCmdSetExtraPrimitiveOverestimationSizeEXT(
 
 static void
 vkr_dispatch_vkCmdSetLineRasterizationModeEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetLineRasterizationModeEXT *args)
 {
    VKR_CMD_CALL(CmdSetLineRasterizationModeEXT, args, args->lineRasterizationMode);
@@ -989,21 +1205,21 @@ vkr_dispatch_vkCmdSetLineRasterizationModeEXT(
 
 static void
 vkr_dispatch_vkCmdSetLineStippleEnableEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetLineStippleEnableEXT *args)
 {
    VKR_CMD_CALL(CmdSetLineStippleEnableEXT, args, args->stippledLineEnable);
 }
 
 static void
-vkr_dispatch_vkCmdSetLogicOpEnableEXT(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetLogicOpEnableEXT(struct vn_dispatch_context *dispatch,
                                       struct vn_command_vkCmdSetLogicOpEnableEXT *args)
 {
    VKR_CMD_CALL(CmdSetLogicOpEnableEXT, args, args->logicOpEnable);
 }
 
 static void
-vkr_dispatch_vkCmdSetPolygonModeEXT(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetPolygonModeEXT(struct vn_dispatch_context *dispatch,
                                     struct vn_command_vkCmdSetPolygonModeEXT *args)
 {
    VKR_CMD_CALL(CmdSetPolygonModeEXT, args, args->polygonMode);
@@ -1011,7 +1227,7 @@ vkr_dispatch_vkCmdSetPolygonModeEXT(UNUSED struct vn_dispatch_context *dispatch,
 
 static void
 vkr_dispatch_vkCmdSetProvokingVertexModeEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetProvokingVertexModeEXT *args)
 {
    VKR_CMD_CALL(CmdSetProvokingVertexModeEXT, args, args->provokingVertexMode);
@@ -1019,7 +1235,7 @@ vkr_dispatch_vkCmdSetProvokingVertexModeEXT(
 
 static void
 vkr_dispatch_vkCmdSetRasterizationSamplesEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetRasterizationSamplesEXT *args)
 {
    VKR_CMD_CALL(CmdSetRasterizationSamplesEXT, args, args->rasterizationSamples);
@@ -1027,7 +1243,7 @@ vkr_dispatch_vkCmdSetRasterizationSamplesEXT(
 
 static void
 vkr_dispatch_vkCmdSetRasterizationStreamEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetRasterizationStreamEXT *args)
 {
    VKR_CMD_CALL(CmdSetRasterizationStreamEXT, args, args->rasterizationStream);
@@ -1035,14 +1251,14 @@ vkr_dispatch_vkCmdSetRasterizationStreamEXT(
 
 static void
 vkr_dispatch_vkCmdSetSampleLocationsEnableEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetSampleLocationsEnableEXT *args)
 {
    VKR_CMD_CALL(CmdSetSampleLocationsEnableEXT, args, args->sampleLocationsEnable);
 }
 
 static void
-vkr_dispatch_vkCmdSetSampleMaskEXT(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetSampleMaskEXT(struct vn_dispatch_context *dispatch,
                                    struct vn_command_vkCmdSetSampleMaskEXT *args)
 {
    VKR_CMD_CALL(CmdSetSampleMaskEXT, args, args->samples, args->pSampleMask);
@@ -1050,7 +1266,7 @@ vkr_dispatch_vkCmdSetSampleMaskEXT(UNUSED struct vn_dispatch_context *dispatch,
 
 static void
 vkr_dispatch_vkCmdSetTessellationDomainOriginEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetTessellationDomainOriginEXT *args)
 {
    VKR_CMD_CALL(CmdSetTessellationDomainOriginEXT, args, args->domainOrigin);
@@ -1058,7 +1274,7 @@ vkr_dispatch_vkCmdSetTessellationDomainOriginEXT(
 
 static void
 vkr_dispatch_vkCmdSetFragmentShadingRateKHR(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetFragmentShadingRateKHR *args)
 {
    VKR_CMD_CALL(CmdSetFragmentShadingRateKHR, args, args->pFragmentSize,
@@ -1066,53 +1282,72 @@ vkr_dispatch_vkCmdSetFragmentShadingRateKHR(
 }
 
 static void
-vkr_dispatch_vkCmdSetSampleLocationsEXT(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetSampleLocationsEXT(struct vn_dispatch_context *dispatch,
                                         struct vn_command_vkCmdSetSampleLocationsEXT *args)
 {
+   VKR_CMD_REQUIRE(vkr_sample_locations_fit(vkr_cmd_physical_device(args->commandBuffer),
+                                            args->pSampleLocationsInfo));
    VKR_CMD_CALL(CmdSetSampleLocationsEXT, args, args->pSampleLocationsInfo);
 }
 
 static void
 vkr_dispatch_vkCmdSetRenderingAttachmentLocations(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetRenderingAttachmentLocations *args)
 {
+   VKR_CMD_REQUIRE(vkr_rendering_locations_fit(vkr_cmd_limits(args->commandBuffer),
+                                               args->pLocationInfo));
    VKR_CMD_CALL(CmdSetRenderingAttachmentLocations, args, args->pLocationInfo);
 }
 
 static void
 vkr_dispatch_vkCmdSetRenderingInputAttachmentIndices(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetRenderingInputAttachmentIndices *args)
 {
+   VKR_CMD_REQUIRE(vkr_rendering_input_indices_fit(vkr_cmd_limits(args->commandBuffer),
+                                                   args->pInputAttachmentIndexInfo));
    VKR_CMD_CALL(CmdSetRenderingInputAttachmentIndices, args,
                 args->pInputAttachmentIndexInfo);
 }
 
 static void
-vkr_dispatch_vkCmdBindDescriptorSets2(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdBindDescriptorSets2(struct vn_dispatch_context *dispatch,
                                       struct vn_command_vkCmdBindDescriptorSets2 *args)
 {
+   VKR_CMD_REQUIRE(vkr_descriptor_sets_fit(
+      vkr_pipeline_layout_from_handle(args->pBindDescriptorSetsInfo->layout),
+      args->pBindDescriptorSetsInfo->firstSet,
+      args->pBindDescriptorSetsInfo->descriptorSetCount,
+      args->pBindDescriptorSetsInfo->pDescriptorSets,
+      args->pBindDescriptorSetsInfo->dynamicOffsetCount));
    VKR_CMD_CALL(CmdBindDescriptorSets2, args, args->pBindDescriptorSetsInfo);
 }
 
 static void
-vkr_dispatch_vkCmdPushConstants2(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdPushConstants2(struct vn_dispatch_context *dispatch,
                                  struct vn_command_vkCmdPushConstants2 *args)
 {
+   VKR_CMD_REQUIRE(
+      vkr_range_fits(args->pPushConstantsInfo->offset, args->pPushConstantsInfo->size,
+                     vkr_cmd_limits(args->commandBuffer)->maxPushConstantsSize));
    VKR_CMD_CALL(CmdPushConstants2, args, args->pPushConstantsInfo);
 }
 
 static void
-vkr_dispatch_vkCmdPushDescriptorSet2(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdPushDescriptorSet2(struct vn_dispatch_context *dispatch,
                                      struct vn_command_vkCmdPushDescriptorSet2 *args)
 {
+   VKR_CMD_REQUIRE(vkr_push_descriptors_fit(
+      vkr_pipeline_layout_from_handle(args->pPushDescriptorSetInfo->layout),
+      args->pPushDescriptorSetInfo->set, args->pPushDescriptorSetInfo->pDescriptorWrites,
+      args->pPushDescriptorSetInfo->descriptorWriteCount));
    VKR_CMD_CALL(CmdPushDescriptorSet2, args, args->pPushDescriptorSetInfo);
 }
 
 static void
 vkr_dispatch_vkCmdBuildAccelerationStructuresIndirectKHR(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdBuildAccelerationStructuresIndirectKHR *args)
 {
    VKR_CMD_CALL(CmdBuildAccelerationStructuresIndirectKHR, args, args->infoCount,
@@ -1122,7 +1357,7 @@ vkr_dispatch_vkCmdBuildAccelerationStructuresIndirectKHR(
 
 static void
 vkr_dispatch_vkCmdBuildAccelerationStructuresKHR(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdBuildAccelerationStructuresKHR *args)
 {
    VKR_CMD_CALL(CmdBuildAccelerationStructuresKHR, args, args->infoCount, args->pInfos,
@@ -1131,7 +1366,7 @@ vkr_dispatch_vkCmdBuildAccelerationStructuresKHR(
 
 static void
 vkr_dispatch_vkCmdCopyAccelerationStructureKHR(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdCopyAccelerationStructureKHR *args)
 {
    VKR_CMD_CALL(CmdCopyAccelerationStructureKHR, args, args->pInfo);
@@ -1139,7 +1374,7 @@ vkr_dispatch_vkCmdCopyAccelerationStructureKHR(
 
 static void
 vkr_dispatch_vkCmdCopyAccelerationStructureToMemoryKHR(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdCopyAccelerationStructureToMemoryKHR *args)
 {
    VKR_CMD_CALL(CmdCopyAccelerationStructureToMemoryKHR, args, args->pInfo);
@@ -1147,7 +1382,7 @@ vkr_dispatch_vkCmdCopyAccelerationStructureToMemoryKHR(
 
 static void
 vkr_dispatch_vkCmdCopyMemoryToAccelerationStructureKHR(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdCopyMemoryToAccelerationStructureKHR *args)
 {
    VKR_CMD_CALL(CmdCopyMemoryToAccelerationStructureKHR, args, args->pInfo);
@@ -1155,7 +1390,7 @@ vkr_dispatch_vkCmdCopyMemoryToAccelerationStructureKHR(
 
 static void
 vkr_dispatch_vkCmdWriteAccelerationStructuresPropertiesKHR(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdWriteAccelerationStructuresPropertiesKHR *args)
 {
    VKR_CMD_CALL(CmdWriteAccelerationStructuresPropertiesKHR, args,
@@ -1165,14 +1400,14 @@ vkr_dispatch_vkCmdWriteAccelerationStructuresPropertiesKHR(
 
 static void
 vkr_dispatch_vkCmdSetRayTracingPipelineStackSizeKHR(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetRayTracingPipelineStackSizeKHR *args)
 {
    VKR_CMD_CALL(CmdSetRayTracingPipelineStackSizeKHR, args, args->pipelineStackSize);
 }
 
 static void
-vkr_dispatch_vkCmdTraceRaysIndirectKHR(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdTraceRaysIndirectKHR(struct vn_dispatch_context *dispatch,
                                        struct vn_command_vkCmdTraceRaysIndirectKHR *args)
 {
    VKR_CMD_CALL(CmdTraceRaysIndirectKHR, args, args->pRaygenShaderBindingTable,
@@ -1181,7 +1416,7 @@ vkr_dispatch_vkCmdTraceRaysIndirectKHR(UNUSED struct vn_dispatch_context *dispat
 }
 
 static void
-vkr_dispatch_vkCmdTraceRaysKHR(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdTraceRaysKHR(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdTraceRaysKHR *args)
 {
    VKR_CMD_CALL(CmdTraceRaysKHR, args, args->pRaygenShaderBindingTable,
@@ -1191,21 +1426,21 @@ vkr_dispatch_vkCmdTraceRaysKHR(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdTraceRaysIndirect2KHR(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdTraceRaysIndirect2KHR(struct vn_dispatch_context *dispatch,
                                         struct vn_command_vkCmdTraceRaysIndirect2KHR *args)
 {
    VKR_CMD_CALL(CmdTraceRaysIndirect2KHR, args, args->indirectDeviceAddress);
 }
 
 static void
-vkr_dispatch_vkCmdSetDepthBias2EXT(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetDepthBias2EXT(struct vn_dispatch_context *dispatch,
                                    struct vn_command_vkCmdSetDepthBias2EXT *args)
 {
    VKR_CMD_CALL(CmdSetDepthBias2EXT, args, args->pDepthBiasInfo);
 }
 
 static void
-vkr_dispatch_vkCmdSetDepthClampRangeEXT(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdSetDepthClampRangeEXT(struct vn_dispatch_context *dispatch,
                                         struct vn_command_vkCmdSetDepthClampRangeEXT *args)
 {
    VKR_CMD_CALL(CmdSetDepthClampRangeEXT, args, args->depthClampMode,
@@ -1214,14 +1449,14 @@ vkr_dispatch_vkCmdSetDepthClampRangeEXT(UNUSED struct vn_dispatch_context *dispa
 
 static void
 vkr_dispatch_vkCmdSetAttachmentFeedbackLoopEnableEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetAttachmentFeedbackLoopEnableEXT *args)
 {
    VKR_CMD_CALL(CmdSetAttachmentFeedbackLoopEnableEXT, args, args->aspectMask);
 }
 
 static void
-vkr_dispatch_vkCmdDrawMeshTasksEXT(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdDrawMeshTasksEXT(struct vn_dispatch_context *dispatch,
                                    struct vn_command_vkCmdDrawMeshTasksEXT *args)
 {
    VKR_CMD_CALL(CmdDrawMeshTasksEXT, args, args->groupCountX, args->groupCountY,
@@ -1230,7 +1465,7 @@ vkr_dispatch_vkCmdDrawMeshTasksEXT(UNUSED struct vn_dispatch_context *dispatch,
 
 static void
 vkr_dispatch_vkCmdDrawMeshTasksIndirectEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdDrawMeshTasksIndirectEXT *args)
 {
    VKR_CMD_CALL(CmdDrawMeshTasksIndirectEXT, args, args->buffer, args->offset,
@@ -1239,7 +1474,7 @@ vkr_dispatch_vkCmdDrawMeshTasksIndirectEXT(
 
 static void
 vkr_dispatch_vkCmdDrawMeshTasksIndirectCountEXT(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdDrawMeshTasksIndirectCountEXT *args)
 {
    VKR_CMD_CALL(CmdDrawMeshTasksIndirectCountEXT, args, args->buffer, args->offset,
@@ -1248,28 +1483,28 @@ vkr_dispatch_vkCmdDrawMeshTasksIndirectCountEXT(
 }
 
 static void
-vkr_dispatch_vkCmdBindSamplerHeapEXT(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdBindSamplerHeapEXT(struct vn_dispatch_context *dispatch,
                                      struct vn_command_vkCmdBindSamplerHeapEXT *args)
 {
    VKR_CMD_CALL(CmdBindSamplerHeapEXT, args, args->pBindInfo);
 }
 
 static void
-vkr_dispatch_vkCmdBindResourceHeapEXT(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdBindResourceHeapEXT(struct vn_dispatch_context *dispatch,
                                       struct vn_command_vkCmdBindResourceHeapEXT *args)
 {
    VKR_CMD_CALL(CmdBindResourceHeapEXT, args, args->pBindInfo);
 }
 
 static void
-vkr_dispatch_vkCmdPushDataEXT(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdPushDataEXT(struct vn_dispatch_context *dispatch,
                               struct vn_command_vkCmdPushDataEXT *args)
 {
    VKR_CMD_CALL(CmdPushDataEXT, args, args->pPushDataInfo);
 }
 
 static void
-vkr_dispatch_vkCmdEndRendering2KHR(UNUSED struct vn_dispatch_context *ctx,
+vkr_dispatch_vkCmdEndRendering2KHR(struct vn_dispatch_context *dispatch,
                                    struct vn_command_vkCmdEndRendering2KHR *args)
 {
    VKR_CMD_CALL(CmdEndRendering2KHR, args, args->pRenderingEndInfo);
@@ -1277,7 +1512,7 @@ vkr_dispatch_vkCmdEndRendering2KHR(UNUSED struct vn_dispatch_context *ctx,
 
 static void
 vkr_dispatch_vkCmdSetPrimitiveRestartIndexEXT(
-   UNUSED struct vn_dispatch_context *ctx,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdSetPrimitiveRestartIndexEXT *args)
 {
    VKR_CMD_CALL(CmdSetPrimitiveRestartIndexEXT, args, args->primitiveRestartIndex);
