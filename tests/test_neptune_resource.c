@@ -61,6 +61,7 @@ struct fake {
    UINT row_pitch, depth_pitch;
    int writes;
    int unmaps;
+   size_t renames;   /* bytes a discard frees and takes anew, or 0 */
 };
 
 static HRESULT NPT_STDMETHODCALLTYPE
@@ -150,9 +151,14 @@ ctx11_map(void *self, void *res, UINT sub, D3D11_MAP type, UINT flags,
 {
    (void)self;
    (void)sub;
-   (void)type;
    (void)flags;
    struct fake *r = res;
+   if (r->renames && type == D3D11_MAP_WRITE_DISCARD) {
+      uint8_t *mem = malloc(r->renames);
+      memset(mem, CANARY, r->renames);
+      free(r->mem);
+      r->mem = mem;
+   }
    out->pData = r->mem;
    out->RowPitch = r->row_pitch;
    out->DepthPitch = r->depth_pitch;
@@ -627,6 +633,40 @@ test_map_d3d11_texture_past_32_bits(void)
 }
 
 static int
+test_unmap_after_the_buffer_moved(void)
+{
+   struct npt_context *ctx = make_context();
+   EXPECT(ctx);
+   struct fake *dc = fake_new(ctx11_vtbl, 0);
+   struct fake *buf = fake_new(buffer11_vtbl, 4096);
+   buf->dim11 = D3D11_RESOURCE_DIMENSION_BUFFER;
+   buf->buffer11.ByteWidth = 4096;
+   buf->renames = 4096;
+   npt_context_register_object(ctx, 20, dc, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+   npt_context_register_object(ctx, 22, buf, NPT_OBJECT_TYPE_ID3D11BUFFER);
+
+   const uint32_t access = NPT_MAP_ACCESS_WRITE | NPT_MAP_ACCESS_DISCARD;
+   uint32_t mapped_size = 0;
+   memset(shm(ctx), 0x55, SHM_SIZE);
+   EXPECT(map(ctx, 20, 22, access, 4096, 0, &mapped_size) == NPT_S_OK);
+   EXPECT(unmap(ctx, 20, 22, 4096) == NPT_S_OK);
+   EXPECT(buf->mem[0] == 0x55 && buf->mem[4095] == 0x55);
+
+   EXPECT(map(ctx, 20, 22, access, 4096, 0, &mapped_size) == NPT_S_OK);
+   EXPECT(npt_resource_unmap(ctx, 20, 22, 0, SHM_ID, 0, 16, access,
+                             NPT_MAP_RANGE_NULL, NPT_MAP_RANGE_NULL) ==
+          NPT_S_OK);
+   unmap(ctx, 20, 22, 4096);
+   EXPECT(buf->mem[0] == 0x55 && buf->mem[15] == 0x55);
+   EXPECT(untouched(buf->mem, 16, 4096));
+
+   npt_context_destroy(ctx);
+   fake_free(buf);
+   fake_free(dc);
+   return 1;
+}
+
+static int
 test_unmap_window_past_the_memory(void)
 {
    struct npt_context *ctx = make_context();
@@ -703,6 +743,7 @@ main(void)
    RUN_TEST(test_map_d3d12_texture_refused);
    RUN_TEST(test_map_d3d11_texture_bounded_by_pitches);
    RUN_TEST(test_map_d3d11_texture_past_32_bits);
+   RUN_TEST(test_unmap_after_the_buffer_moved);
    RUN_TEST(test_unmap_window_past_the_memory);
    RUN_TEST(test_map_outlives_release);
    printf("%d/%d passed\n", tests_run - tests_failed, tests_run);

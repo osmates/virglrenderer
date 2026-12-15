@@ -54,6 +54,7 @@ struct npt_sync_map_entry {
     * wrote it in place, so UNMAP copies nothing. */
    bool     external;
    bool     d3d11;         /* mapped through an ID3D11DeviceContext */
+   bool     renamed_by_map; /* a dynamic buffer: each discard moves it */
 };
 
 struct npt_resource {

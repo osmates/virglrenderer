@@ -468,6 +468,23 @@ npt_resource_backend_unmap(void *imm_ctx, void *resource,
       unmap12(resource, subresource, NULL);
 }
 
+/* A discard since the MAP gave the buffer other memory, and the backend may
+ * have freed what it had.  A no-overwrite map returns what it has now. */
+static bool
+npt_sync_map_is_current(void *imm_ctx, const struct npt_sync_map_entry *entry)
+{
+   if (!entry->renamed_by_map)
+      return true;
+   PFN_ID3D11DeviceContext_Map map_fn =
+      NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext_Map, npt_com_vtable(imm_ctx),
+                        NPT_VTBL_ID3D11DeviceContext_Map);
+   D3D11_MAPPED_SUBRESOURCE now;
+   memset(&now, 0, sizeof(now));
+   const HRESULT hr = map_fn(imm_ctx, entry->resource, entry->subresource,
+                             D3D11_MAP_WRITE_NO_OVERWRITE, 0, &now);
+   return !NPT_FAILED(hr) && now.pData == entry->mapped_data;
+}
+
 static HRESULT
 npt_resource_map_pinned(struct npt_context *ctx,
                         uint64_t context_id, uint64_t resource_id,
@@ -666,6 +683,9 @@ npt_resource_map_pinned(struct npt_context *ctx,
          .persistent   = !!(access_flags & NPT_MAP_ACCESS_PERSISTENT),
          .external     = external,
          .d3d11        = context_id != 0,
+         .renamed_by_map = context_id && shape.buffer &&
+                           (access_flags & (NPT_MAP_ACCESS_DISCARD |
+                                            NPT_MAP_ACCESS_NO_OVERWRITE)),
       };
    }
    mtx_unlock(&ctx->sync_maps.mutex);
@@ -785,7 +805,19 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
       return NPT_E_FAIL;
    }
 
-   if ((entry.access_flags & NPT_MAP_ACCESS_WRITE) && !entry.external) {
+   void *imm_ctx = NULL;
+   if (context_id) {
+      imm_ctx = npt_context_lookup_object(ctx, NULL, context_id,
+                                          NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+      if (!imm_ctx || !npt_context_hold_object(ctx, imm_ctx)) {
+         npt_log("unmap_resource: NULL immediate context");
+         npt_com_release(entry.resource);
+         return NPT_E_FAIL;
+      }
+   }
+
+   if ((entry.access_flags & NPT_MAP_ACCESS_WRITE) && !entry.external &&
+       npt_sync_map_is_current(imm_ctx, &entry)) {
       /* MIN(guest byte_size, recorded mapped_size) so we don't
        * overrun the D3D region with stale/padded SHM bytes.  0 means
        * "use the full mapped_size". */
@@ -815,16 +847,9 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
       return unmap12 ? NPT_S_OK : NPT_E_FAIL;
    }
 
-   void *imm_ctx = npt_context_lookup_object(ctx, NULL, context_id,
-                                              NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
-   if (!npt_context_hold_object(ctx, imm_ctx))
-      imm_ctx = NULL;
-   if (imm_ctx)
-      npt_resource_backend_unmap(imm_ctx, resource, subresource);
-   else
-      npt_log("unmap_resource: NULL immediate context");
+   npt_resource_backend_unmap(imm_ctx, resource, subresource);
    npt_com_release(entry.resource);
-   return imm_ctx ? NPT_S_OK : NPT_E_FAIL;
+   return NPT_S_OK;
 }
 
 /* MAP/UNMAP copy through the guest's shmem for the whole call, outside
