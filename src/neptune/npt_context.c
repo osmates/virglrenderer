@@ -1631,9 +1631,21 @@ npt_interface_serialized(uint16_t iface, bool *list)
    }
 }
 
+/* A command list's methods that record, which is all but these. */
+static bool
+npt_method_records(uint16_t iface, uint8_t method)
+{
+   if (iface == NPT_IFACE_ID_ID3D12CommandList)
+      return false;
+   return iface != NPT_IFACE_ID_ID3D12GraphicsCommandList ||
+          (method != NPT_METHOD_ID3D12GraphicsCommandList_Close &&
+           method != NPT_METHOD_ID3D12GraphicsCommandList_Reset);
+}
+
 /* Looks the command's object up once, takes its lock, and leaves the
  * pointer for the dispatch to use (npt_cs_handle_lookup).  An object it
- * cannot lock is left out, and the dispatch reports a miss. */
+ * cannot lock is left out, and so is a closed list a command would record
+ * into: the dispatch reports a miss. */
 static void
 npt_context_hold_self(struct npt_context *ctx, struct npt_cs_decoder *dec,
                       const struct npt_command_header *hdr)
@@ -1658,6 +1670,9 @@ npt_context_hold_self(struct npt_context *ctx, struct npt_cs_decoder *dec,
               "refused", hdr->object_id);
       return;
    }
+   if (list && !lock->recording &&
+       npt_method_records(iface, hdr->cmd_type & 0xFFu))
+      return;
    dec->self_ptr = self;
 }
 

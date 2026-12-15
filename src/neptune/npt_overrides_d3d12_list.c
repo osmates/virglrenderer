@@ -5,7 +5,8 @@
  * Command lists and the allocators they record into, across rings.  The
  * dispatch holds a list's lock and its allocator's for every list method
  * (npt_serial.h); these hold the other lists and allocators a call reaches,
- * and keep the list-to-allocator binding the dispatch reads.
+ * and keep what the dispatch reads of a list: the allocator it is bound to,
+ * and whether it is recording.
  */
 
 #include "npt_com.h"
@@ -38,10 +39,12 @@ npt_hold(struct npt_context *ctx, void *obj, bool list)
 /* Points a list, held or not published yet, at the allocator a call made
  * it record into, which the call holds. */
 static void
-npt_bind(struct npt_context *ctx, struct npt_object_lock *list, void *allocator)
+npt_start_recording(struct npt_context *ctx, struct npt_object_lock *list,
+                    void *allocator)
 {
    struct npt_object_lock *old = npt_object_lock_bind(
       list, npt_context_object_lock(ctx, allocator, false));
+   list->recording = true;
    npt_context_unref_lock(ctx, old);
 }
 
@@ -63,6 +66,19 @@ npt_override_ID3D12CommandQueue_ExecuteCommandLists(
 }
 
 static HRESULT
+npt_override_ID3D12GraphicsCommandList_Close(
+   struct npt_dispatch_context *dctx,
+   struct npt_command_ID3D12GraphicsCommandList_Close *args,
+   PFN_ID3D12GraphicsCommandList_Close original)
+{
+   struct npt_object_lock *list = npt_context_object_lock(
+      npt_context_from_dispatch(dctx), args->_self, false);
+   list->recording = false;
+   return args->ret = original(args->_self);
+}
+
+/* A Reset that fails leaves the list as it was. */
+static HRESULT
 npt_override_ID3D12GraphicsCommandList_Reset(
    struct npt_dispatch_context *dctx,
    struct npt_command_ID3D12GraphicsCommandList_Reset *args,
@@ -73,18 +89,22 @@ npt_override_ID3D12GraphicsCommandList_Reset(
       return args->ret = NPT_E_INVALIDARG;
    args->ret = original(args->_self, args->pAllocator, args->pInitialState);
    if (NPT_SUCCEEDED(args->ret))
-      npt_bind(ctx, npt_context_object_lock(ctx, args->_self, false),
-               args->pAllocator);
+      npt_start_recording(ctx,
+                          npt_context_object_lock(ctx, args->_self, false),
+                          args->pAllocator);
    return args->ret;
 }
 
+/* Another ring may have closed the list while the bundle was waited for. */
 static void
 npt_override_ID3D12GraphicsCommandList_ExecuteBundle(
    struct npt_dispatch_context *dctx,
    struct npt_command_ID3D12GraphicsCommandList_ExecuteBundle *args,
    PFN_ID3D12GraphicsCommandList_ExecuteBundle original)
 {
-   if (npt_hold(npt_context_from_dispatch(dctx), args->pCommandList, true))
+   struct npt_context *ctx = npt_context_from_dispatch(dctx);
+   if (npt_hold(ctx, args->pCommandList, true) &&
+       npt_context_object_lock(ctx, args->_self, false)->recording)
       original(args->_self, args->pCommandList);
 }
 
@@ -112,12 +132,13 @@ npt_override_ID3D12Device_CreateCommandList(
       *args->ppCommandList = NULL;
       return args->ret = NPT_E_OUTOFMEMORY;
    }
-   npt_bind(ctx, list, args->pCommandAllocator);
+   npt_start_recording(ctx, list, args->pCommandAllocator);
    return args->ret;
 }
 
 struct npt_dispatch_id3d12graphicscommandlist_overrides
 npt_id3d12graphicscommandlist_overrides = {
+   .Close = npt_override_ID3D12GraphicsCommandList_Close,
    .Reset = npt_override_ID3D12GraphicsCommandList_Reset,
    .ExecuteBundle = npt_override_ID3D12GraphicsCommandList_ExecuteBundle,
 };

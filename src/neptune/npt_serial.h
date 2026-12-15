@@ -45,6 +45,9 @@ struct npt_object_lock {
    /* A command list's allocator, with a ref; read and written under
     * `mutex`. */
    struct npt_object_lock *allocator;
+   /* A command list takes record calls: from its creation or a Reset that
+    * succeeds until its Close.  Under `mutex`. */
+   bool recording;
 };
 
 #define NPT_LOCKSET_MAX_ENTERED 4

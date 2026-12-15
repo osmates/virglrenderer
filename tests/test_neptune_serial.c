@@ -64,6 +64,8 @@ struct fake {
    atomic_int calls;
    /* A list's allocator, as its last Reset left it. */
    struct fake *allocator;
+   /* How many more of a list's Resets fail, leaving it as it was. */
+   int fail_resets;
    D3D11_RESOURCE_DIMENSION dim11;
    D3D11_TEXTURE2D_DESC tex11;
    /* How long a method on it takes, when not call_us. */
@@ -167,6 +169,11 @@ list_reset(void *self, void *allocator, void *pso)
    (void)pso;
    struct fake *list = self;
    enter(list);
+   if (list->fail_resets) {
+      list->fail_resets--;
+      leave(list);
+      return NPT_E_INVALIDARG;
+   }
    enter(allocator);
    list->allocator = allocator;
    pause_call(NULL);
@@ -864,6 +871,67 @@ test_execute_against_allocator_reset(void)
    return 1;
 }
 
+/* A closed list takes no record call, also after a Reset that failed,
+ * until one succeeds.  A Reset that fails on an open list leaves it open. */
+static int
+test_closed_list_refuses_record_calls(void)
+{
+   struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+   EXPECT(ctx);
+   struct fake *list = fake_new(list_vtbl);
+   struct fake *bundle = fake_new(list_vtbl);
+   struct fake *first = fake_new(allocator_vtbl);
+   struct fake *second = fake_new(allocator_vtbl);
+   struct ring r;
+   ring_init(&r, ctx);
+   add_allocator(ctx, ID_ALLOCATOR, first);
+   add_allocator(ctx, ID_ALLOCATOR2, second);
+   add_list(ctx, &r, ID_LIST, list, ID_ALLOCATOR);
+   add_list(ctx, &r, ID_LIST + 1, bundle, ID_ALLOCATOR);
+
+   list->fail_resets = 1;
+   call_list_reset(&r.stream, ID_LIST, ID_ALLOCATOR2);
+   call_execute_bundle(&r.stream, ID_LIST, ID_LIST + 1);
+   int calls = atomic_load(&list->calls);
+   EXPECT(ring_submit(&r));
+   EXPECT(atomic_load(&list->calls) == calls + 1);
+   EXPECT(list->allocator == first);
+
+   /* Close is the host's to answer. */
+   r.stream.size = 0;
+   call_list_close(&r.stream, ID_LIST);
+   call_list_reset(&r.stream, ID_LIST, ID_ALLOCATOR2);
+   call_execute_bundle(&r.stream, ID_LIST, ID_LIST + 1);
+   calls = atomic_load(&list->calls);
+   EXPECT(ring_submit(&r));
+   EXPECT(atomic_load(&list->calls) == calls + 3);
+   EXPECT(list->allocator == second);
+
+   r.stream.size = 0;
+   list->fail_resets = 1;
+   call_list_reset(&r.stream, ID_LIST, ID_ALLOCATOR);
+   call_execute_bundle(&r.stream, ID_LIST, ID_LIST + 1);
+   calls = atomic_load(&list->calls);
+   EXPECT(ring_submit(&r));
+   EXPECT(atomic_load(&list->calls) == calls + 2);
+   EXPECT(list->allocator == second);
+
+   r.stream.size = 0;
+   call_list_close(&r.stream, ID_LIST);
+   call_execute_bundle(&r.stream, ID_LIST, ID_LIST + 1);
+   calls = atomic_load(&list->calls);
+   EXPECT(ring_submit(&r));
+   EXPECT(atomic_load(&list->calls) == calls + 1);
+
+   ring_fini(&r);
+   npt_context_destroy(ctx);
+   free(list);
+   free(bundle);
+   free(first);
+   free(second);
+   return 1;
+}
+
 /* A list moved to another allocator by a Reset on one ring holds the new
  * one from then on, against a Reset of that allocator on another. */
 static int
@@ -1217,6 +1285,9 @@ test_execute_bundle_holds_bundle(void)
    ring_init(&b, ctx);
    add_list(ctx, &a, ID_LIST, list, ID_ALLOCATOR);
    add_list(ctx, &a, ID_LIST + 1, bundle, ID_ALLOCATOR2);
+   call_list_reset(&a.stream, ID_LIST, ID_ALLOCATOR);
+   EXPECT(ring_submit(&a));
+   a.stream.size = 0;
    call_execute_bundle(&a.stream, ID_LIST, ID_LIST + 1);
    call_allocator_reset(&b.stream, ID_ALLOCATOR2);
    ring_start(&a, ROUNDS);
@@ -1731,6 +1802,7 @@ main(int argc, char **argv)
    RUN_TEST(test_two_rings_close_one_list);
    RUN_TEST(test_execute_against_allocator_reset);
    RUN_TEST(test_reset_moves_list_to_new_allocator);
+   RUN_TEST(test_closed_list_refuses_record_calls);
    RUN_TEST(test_release_waits_for_call);
    RUN_TEST(test_ctx11_call_against_update);
    RUN_TEST(test_self_id_reused_while_held);
