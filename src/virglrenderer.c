@@ -598,13 +598,18 @@ int virgl_renderer_set_limits(const struct virgl_renderer_limits *limits)
    if (!limits || limits->version != VIRGL_RENDERER_LIMITS_VERSION)
       return EINVAL;
 
+   bool taken = false;
 #ifdef ENABLE_VREND
    if (state.vrend_initialized) {
       vrend_renderer_set_limits(limits);
-      return 0;
+      taken = true;
    }
 #endif
-   return EINVAL;
+   if (state.proxy_initialized) {
+      proxy_renderer_set_memory_limit(limits->shared_memory_bytes);
+      taken = true;
+   }
+   return taken ? 0 : EINVAL;
 }
 
 void virgl_renderer_set_d3d12_library(const char *path)

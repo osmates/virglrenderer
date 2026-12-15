@@ -856,7 +856,7 @@ main(void)
       return 1;
    pthread_t server;
    pthread_create(&server, NULL, server_thread, NULL);
-   proxy_memory_set_limit(LIMIT);
+   proxy_renderer_set_memory_limit(LIMIT);
 
    RUN_TEST(test_memory_is_shared);
    RUN_TEST(test_sockets_in_flight_arrive_whole);

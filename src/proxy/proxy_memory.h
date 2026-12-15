@@ -29,8 +29,7 @@ proxy_memory_init(struct proxy_memory *mem, int *out_context_fd);
 void
 proxy_memory_fini(struct proxy_memory *mem);
 
-/* The most all contexts hold together: the machine's physical memory unless
- * a test sets less. */
+/* The most all contexts hold together; 0 is the machine's physical memory. */
 void
 proxy_memory_set_limit(uint64_t limit);
 

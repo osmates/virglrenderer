@@ -199,7 +199,7 @@ VIRGL_EXPORT int virgl_renderer_init(void *cookie, int flags, struct virgl_rende
  */
 VIRGL_EXPORT void virgl_renderer_set_d3d12_library(const char *path);
 
-#define VIRGL_RENDERER_LIMITS_VERSION 1
+#define VIRGL_RENDERER_LIMITS_VERSION 2
 
 /*
  * Limits on what the command streams of virgl contexts can make the renderer
@@ -222,6 +222,10 @@ struct virgl_renderer_limits {
    /* one shader: the TGSI text it declares and the tokens it is parsed into */
    uint32_t shader_text_bytes;
    uint32_t shader_tokens;
+   /* Shared memory the render server's contexts hold together, on macOS. A
+    * context is refused more than that and goes on. 0 is the machine's
+    * physical memory. */
+   uint64_t shared_memory_bytes;
 };
 
 /* For the commands submitted after it, until virgl_renderer_cleanup. */

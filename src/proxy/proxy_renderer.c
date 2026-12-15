@@ -8,6 +8,7 @@
 #include "virtgpu_drm.h"
 
 #include "proxy_client.h"
+#include "proxy_memory.h"
 #include "proxy_renderer.h"
 #include "proxy_server.h"
 
@@ -52,6 +53,7 @@ proxy_renderer_fini(void)
    if (proxy_renderer.server)
       proxy_server_destroy(proxy_renderer.server);
 
+   proxy_memory_set_limit(0);
    memset(&proxy_renderer, 0, sizeof(struct proxy_renderer));
 }
 
@@ -59,6 +61,12 @@ void
 proxy_renderer_reset(void)
 {
    proxy_client_reset(proxy_renderer.client);
+}
+
+void
+proxy_renderer_set_memory_limit(uint64_t limit)
+{
+   proxy_memory_set_limit(limit);
 }
 
 size_t
