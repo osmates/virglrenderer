@@ -1,0 +1,470 @@
+/*
+ * Copyright 2026 Ngo Quoc Dat
+ * SPDX-License-Identifier: MIT
+ *
+ * Events, rings and shared memory the guest gives up on one thread while
+ * another thread of the host still uses them.  A mistake is a use of freed
+ * memory, so run this with AddressSanitizer.
+ */
+
+#include "config.h"
+
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "virgl_context.h"
+
+#include "neptune/npt_context.h"
+#include "neptune/npt_event.h"
+#include "neptune/npt_feedback.h"
+#include "neptune/npt_library.h"
+#include "neptune/npt_renderer.h"
+#include "neptune/npt_ring.h"
+
+static int tests_run = 0;
+static int tests_failed = 0;
+
+#define RUN_TEST(fn)                                     \
+   do {                                                  \
+      const char *only = getenv("NPT_TEST_ONLY");        \
+      if (only && strcmp(only, #fn))                     \
+         break;                                          \
+      tests_run++;                                       \
+      printf("  %-50s ", #fn);                           \
+      fflush(stdout);                                    \
+      if (fn()) {                                        \
+         printf("PASS\n");                               \
+      } else {                                           \
+         printf("FAIL\n");                               \
+         tests_failed++;                                 \
+      }                                                  \
+   } while (0)
+
+#define EXPECT(cond)                                     \
+   do {                                                  \
+      if (!(cond)) {                                     \
+         fprintf(stderr, "    EXPECT failed: %s:%d: %s\n", \
+                 __FILE__, __LINE__, #cond);             \
+         return 0;                                       \
+      }                                                  \
+   } while (0)
+
+#define TRANSPORT(subgroup, method)                      \
+   NPT_TRANSPORT_CMD_TYPE(NPT_TRANSPORT_SUBGROUP_##subgroup, \
+                          NPT_TRANSPORT_##subgroup##_##method)
+#define FLUSH                                            \
+   NPT_CMD_TYPE(255, NPT_IFACE_ID_ID3D11DeviceContext,   \
+                NPT_METHOD_ID3D11DeviceContext_Flush)
+
+#define RING_BUFFER 4096
+#define RING_SHM 65536
+#define DATA_SHM_ID 1000
+#define FAR 0x1000u
+
+/* Rings here are named by the resource they live in. */
+#define TARGET 1
+#define WAITERS 8
+#define ROUNDS 20
+
+static void
+retire_fence(uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id)
+{
+   (void)ctx_id;
+   (void)ring_idx;
+   (void)fence_id;
+}
+
+static bool
+make_shm(struct npt_context *ctx, uint32_t res_id)
+{
+   struct virgl_context_blob blob;
+   if (!npt_context_create_resource(ctx, res_id, 0, RING_SHM, 0, &blob))
+      return false;
+   close(blob.u.fd);
+   return true;
+}
+
+static uint8_t *
+shm(struct npt_context *ctx, uint32_t res_id)
+{
+   return npt_context_get_resource(ctx, res_id)->u.data;
+}
+
+static bool
+make_ring(struct npt_context *ctx, uint32_t id)
+{
+   const struct npt_cmd_create_ring cmd = {
+      .ring_id = id,
+      .res_id = id,
+      .head_offset = 0,
+      .tail_offset = 64,
+      .status_offset = 128,
+      .extra_offset = 192,
+      .extra_size = 64,
+      .buffer_offset = RING_BUFFER,
+      .buffer_size = RING_BUFFER,
+   };
+   return make_shm(ctx, id) && npt_ring_create_from_cmd(ctx, &cmd);
+}
+
+static void
+send(struct npt_context *ctx, uint32_t ring_id, const void *cmd, size_t size)
+{
+   struct npt_ring *ring = npt_ring_find_by_id(ctx, ring_id);
+   const uint32_t tail = npt_ring_load_tail(ring);
+   memcpy(shm(ctx, ring_id) + RING_BUFFER + tail, cmd, size);
+   atomic_store_explicit((_Atomic uint32_t *)(shm(ctx, ring_id) + 64),
+                         tail + (uint32_t)size, memory_order_release);
+   npt_ring_notify(ring);
+}
+
+#define SEND(ctx, ring_id, type, obj, ...)               \
+   do {                                                  \
+      type cmd_ = { __VA_ARGS__ };                       \
+      cmd_.header.object_id = (obj);                     \
+      cmd_.header.cmd_size = sizeof(cmd_);               \
+      send(ctx, ring_id, &cmd_, sizeof(cmd_));           \
+   } while (0)
+
+/* An ID3D11DeviceContext and ID3D11Fence whose call the test holds open.
+ * The last release frees it. */
+struct fake {
+   void *const *vtbl;
+   atomic_int refs;
+   atomic_int calls;
+   atomic_int *entered;
+   atomic_int *open;
+   atomic_int *left;
+};
+
+static HRESULT NPT_STDMETHODCALLTYPE
+fake_qi(void *self, const GUID *riid, void **out)
+{
+   (void)riid;
+   atomic_fetch_add(&((struct fake *)self)->refs, 1);
+   *out = self;
+   return 0;
+}
+
+static uint32_t NPT_STDMETHODCALLTYPE
+fake_add_ref(void *self)
+{
+   return atomic_fetch_add(&((struct fake *)self)->refs, 1) + 1;
+}
+
+static uint32_t NPT_STDMETHODCALLTYPE
+fake_release(void *self)
+{
+   const int refs = atomic_fetch_sub(&((struct fake *)self)->refs, 1) - 1;
+   if (!refs)
+      free(self);
+   return refs;
+}
+
+static void
+fake_hold(struct fake *f)
+{
+   atomic_int *left = f->left;
+   if (f->entered) {
+      atomic_store(f->entered, 1);
+      while (!atomic_load(f->open))
+         usleep(100);
+   }
+   atomic_fetch_add(&f->calls, 1);
+   if (left)
+      atomic_store(left, 1);
+}
+
+static void NPT_STDMETHODCALLTYPE
+fake_flush(void *self)
+{
+   fake_hold(self);
+}
+
+static UINT64 NPT_STDMETHODCALLTYPE
+fake_get_completed_value(void *self)
+{
+   fake_hold(self);
+   return 7;
+}
+
+static void *const context_vtbl[] = {
+   [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
+   [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D11DeviceContext_Flush] = (void *)fake_flush,
+};
+
+static void *const fence_vtbl[] = {
+   [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
+   [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D11Fence_GetCompletedValue] =
+      (void *)fake_get_completed_value,
+};
+
+static atomic_int entered, open_gate, left;
+
+static struct fake *
+new_fake(void *const *vtbl, bool held)
+{
+   struct fake *f = calloc(1, sizeof(*f));
+   f->vtbl = vtbl;
+   atomic_init(&f->refs, 1);
+   if (held) {
+      atomic_store(&entered, 0);
+      atomic_store(&open_gate, 0);
+      f->entered = &entered;
+      f->open = &open_gate;
+   }
+   atomic_store(&left, 0);
+   f->left = &left;
+   return f;
+}
+
+static bool
+wait_for(atomic_int *flag)
+{
+   for (int i = 0; i < 50000 && !atomic_load(flag); i++)
+      usleep(100);
+   return atomic_load(flag);
+}
+
+struct fake_event {
+   int fds[2];
+};
+
+static void *
+event_create(int manual_reset, int initial_state)
+{
+   (void)manual_reset;
+   (void)initial_state;
+   struct fake_event *e = malloc(sizeof(*e));
+   return pipe(e->fds) ? NULL : e;
+}
+
+static void
+event_close(void *handle)
+{
+   struct fake_event *e = handle;
+   close(e->fds[0]);
+   close(e->fds[1]);
+   free(e);
+}
+
+static int
+event_dup_fd(void *handle)
+{
+   return dup(((struct fake_event *)handle)->fds[0]);
+}
+
+static int
+test_event_released_more_than_registered(void)
+{
+   const uint64_t token = 0x44;
+   const uint32_t timeline = NPT_EVENT_RING_BASE;
+   struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+   EXPECT(ctx);
+
+   npt_event_register(ctx, token);
+   EXPECT(npt_event_arm(ctx, token, timeline));
+   npt_event_release(ctx, token);
+   npt_event_release(ctx, token);
+   npt_event_release(ctx, token);
+
+   struct npt_event_paired paired;
+   const int fd = npt_event_pop_arm_or_park_fence(ctx, timeline, 1, &paired);
+   EXPECT(fd >= 0);
+   close(fd);
+   EXPECT(paired.release_proxy && paired.release_proxy->token == token);
+   npt_event_release_proxy(ctx, paired.release_proxy);
+
+   /* As many releases as registrations still free it. */
+   npt_event_register(ctx, token);
+   npt_event_register(ctx, token);
+   npt_event_release(ctx, token);
+   EXPECT(_mesa_hash_table_num_entries(ctx->event_proxies) == 1);
+   npt_event_release(ctx, token);
+   EXPECT(_mesa_hash_table_num_entries(ctx->event_proxies) == 0);
+
+   npt_context_destroy(ctx);
+   return 1;
+}
+
+static struct npt_context *
+make_waiters(void)
+{
+   struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+   for (uint32_t id = TARGET; ctx && id <= TARGET + WAITERS; id++)
+      if (!make_ring(ctx, id))
+         return NULL;
+   return ctx;
+}
+
+static void
+wait_for_peers(struct npt_context *ctx)
+{
+   for (uint32_t id = TARGET + 1; id <= TARGET + WAITERS; id++)
+      SEND(ctx, id, struct npt_cmd_wait_peer_ring, 0,
+           .header.cmd_type = TRANSPORT(RING, WAIT_PEER),
+           .ring_id = TARGET, .seqno = FAR);
+   usleep(3000);
+}
+
+static int
+test_ring_destroyed_under_a_seqno_wait(void)
+{
+   for (int round = 0; round < ROUNDS; round++) {
+      struct npt_context *ctx = make_waiters();
+      EXPECT(ctx);
+      for (uint32_t id = TARGET + 1; id <= TARGET + WAITERS; id++)
+         SEND(ctx, id, struct npt_cmd_wait_virtqueue_seqno, 0,
+              .header.cmd_type = TRANSPORT(RING, WAIT_VQ_SEQNO),
+              .ring_id = TARGET, .seqno = FAR);
+      usleep(3000);
+      EXPECT(npt_ring_destroy_by_id(ctx, TARGET));
+      usleep(1000);
+      npt_context_destroy(ctx);
+   }
+   return 1;
+}
+
+static int
+test_ring_memory_destroyed_under_a_peer_wait(void)
+{
+   for (int round = 0; round < ROUNDS; round++) {
+      struct npt_context *ctx = make_waiters();
+      EXPECT(ctx);
+      wait_for_peers(ctx);
+      npt_context_destroy_resource(ctx, TARGET);
+      usleep(1000);
+      npt_context_destroy(ctx);
+   }
+   return 1;
+}
+
+static int
+test_context_destroyed_under_a_peer_wait(void)
+{
+   for (int round = 0; round < ROUNDS; round++) {
+      struct npt_context *ctx = make_waiters();
+      EXPECT(ctx);
+      wait_for_peers(ctx);
+      npt_context_destroy(ctx);
+   }
+   return 1;
+}
+
+static int
+test_command_stream_outlives_its_memory(void)
+{
+   struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+   EXPECT(ctx && make_ring(ctx, TARGET) && make_shm(ctx, DATA_SHM_ID));
+   struct fake *held = new_fake(context_vtbl, true);
+   struct fake *next = new_fake(context_vtbl, false);
+   held->left = NULL;
+   npt_context_register_object(ctx, 20, held,
+                               NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+   npt_context_register_object(ctx, 21, next,
+                               NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+
+   const struct npt_command_header nested[] = {
+      { .cmd_type = FLUSH, .object_id = 20, .cmd_size = sizeof(nested[0]) },
+      { .cmd_type = FLUSH, .object_id = 21, .cmd_size = sizeof(nested[0]) },
+   };
+   memcpy(shm(ctx, DATA_SHM_ID), nested, sizeof(nested));
+   SEND(ctx, TARGET, struct npt_cmd_execute_command_stream, 0,
+        .header.cmd_type = TRANSPORT(RESOURCE, EXECUTE_CMD_STREAM),
+        .res_id = DATA_SHM_ID, .size = sizeof(nested));
+
+   EXPECT(wait_for(&entered));
+   npt_context_destroy_resource(ctx, DATA_SHM_ID);
+   atomic_store(&open_gate, 1);
+   EXPECT(wait_for(&left));
+   EXPECT(next->calls == 1);
+
+   npt_context_destroy(ctx);
+   return 1;
+}
+
+static int
+test_feedback_poll_outlives_its_slot(void)
+{
+   struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+   EXPECT(ctx && make_ring(ctx, TARGET) && make_shm(ctx, DATA_SHM_ID));
+   struct fake *fence = new_fake(fence_vtbl, true);
+   npt_context_register_object(ctx, 20, fence, NPT_OBJECT_TYPE_ID3D11FENCE);
+   npt_feedback_fence_register(ctx, 20, DATA_SHM_ID, 0,
+                               NPT_FENCE_FEEDBACK_API_D3D11);
+   npt_feedback_fence_mark_signal(ctx, fence, 7);
+
+   EXPECT(wait_for(&entered));
+   npt_context_destroy_resource(ctx, DATA_SHM_ID);
+   atomic_store(&open_gate, 1);
+   EXPECT(wait_for(&left));
+
+   npt_context_destroy(ctx);
+   return 1;
+}
+
+static void *
+destroy_data(void *ctx)
+{
+   npt_context_destroy_resource(ctx, DATA_SHM_ID);
+   return NULL;
+}
+
+static int
+test_reply_stream_set_while_its_memory_goes(void)
+{
+   for (int round = 0; round < 4 * ROUNDS; round++) {
+      struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+      EXPECT(ctx && make_ring(ctx, TARGET) && make_shm(ctx, DATA_SHM_ID));
+      npt_context_register_object(ctx, 20, new_fake(context_vtbl, false),
+                                  NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+      struct npt_ring *ring = npt_ring_find_by_id(ctx, TARGET);
+
+      /* Stops the ring between its lookup and its use of the resource. */
+      mtx_lock(&ring->encoder.mutex);
+      SEND(ctx, TARGET, struct npt_cmd_set_reply_stream, 0,
+           .header.cmd_type = TRANSPORT(CORE, SET_REPLY_STREAM),
+           .res_id = DATA_SHM_ID, .size = RING_SHM);
+      usleep(1000);
+      pthread_t thread;
+      EXPECT(!pthread_create(&thread, NULL, destroy_data, ctx));
+      usleep(1000);
+      mtx_unlock(&ring->encoder.mutex);
+      pthread_join(thread, NULL);
+
+      SEND(ctx, TARGET, struct npt_cmd_com_query_interface, 20,
+           .header.cmd_type = TRANSPORT(COM, QUERY_INTERFACE),
+           .header.cmd_flags = NPT_CMD_FLAG_REPLY,
+           .iid = NPT_IID_ID3D11DeviceContext, .guest_id = 21);
+      usleep(1000);
+      npt_context_destroy(ctx);
+   }
+   return 1;
+}
+
+int
+main(void)
+{
+   npt_renderer_init(0, NULL);
+   struct npt_d3d_library *lib = npt_renderer_get_library();
+   lib->pfn_event_create = event_create;
+   lib->pfn_event_close = event_close;
+   lib->pfn_event_dup_fd = event_dup_fd;
+
+   printf("neptune lifetime tests:\n");
+   RUN_TEST(test_event_released_more_than_registered);
+   RUN_TEST(test_ring_destroyed_under_a_seqno_wait);
+   RUN_TEST(test_ring_memory_destroyed_under_a_peer_wait);
+   RUN_TEST(test_context_destroyed_under_a_peer_wait);
+   RUN_TEST(test_command_stream_outlives_its_memory);
+   RUN_TEST(test_feedback_poll_outlives_its_slot);
+   RUN_TEST(test_reply_stream_set_while_its_memory_goes);
+   printf("%d/%d passed\n", tests_run - tests_failed, tests_run);
+   return tests_failed ? 1 : 0;
+}

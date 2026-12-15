@@ -121,8 +121,11 @@ if with_fuzzer
 endif
 
 if with_neptune
+   dxn_headers_dep = dependency('directx-native-headers',
+      fallback : ['directx-native', 'directx_native_headers_dep'])
    neptune_test_depends = [
       libvirglrenderer_dep,
+      dxn_headers_dep,
    ]
 
    neptune_test_inc = include_directories('../src')
@@ -130,6 +133,7 @@ if with_neptune
    neptune_tests = [
       ['test_neptune_init', 'test_neptune_init.c'],
       ['test_neptune_async_create', 'test_neptune_async_create.c'],
+      ['test_neptune_lifetime', 'test_neptune_lifetime.c'],
       ['test_neptune_object', 'test_neptune_object.c'],
       ['test_neptune_ring_qos', 'test_neptune_ring_qos.c'],
       ['test_neptune_resource', 'test_neptune_resource.c'],
@@ -151,8 +155,6 @@ if with_neptune
 
    # Stand-ins for a backend library with and without D3D12, which the
    # capset reads and the D3D12 test's loader opens.
-   dxn_headers_dep = dependency('directx-native-headers',
-      fallback : ['directx-native', 'directx_native_headers_dep'])
    npt_fixture_d3d12 = shared_library('npt-fixture-d3d12',
       'neptune_backend_fixture.c',
       c_args : ['-DNPT_FIXTURE_D3D12'],
@@ -181,7 +183,7 @@ if with_neptune
    endif
    exe = executable('test_neptune_d3d12', 'test_neptune_d3d12.c',
                     include_directories : neptune_test_inc,
-                    dependencies : [neptune_test_depends, dxn_headers_dep])
+                    dependencies : neptune_test_depends)
    test('test_neptune_d3d12', exe, env : neptune_d3d12_env,
         depends : [npt_fixture_d3d12, npt_fixture_d3d11])
 endif
