@@ -21,6 +21,19 @@ extern struct npt_dispatch_id3d11device1_overrides npt_id3d11device1_overrides;
 extern struct npt_dispatch_id3d11device5_overrides npt_id3d11device5_overrides;
 extern struct npt_dispatch_id3d11fence_overrides npt_id3d11fence_overrides;
 
+/* SetPrivateDataInterface refusals (npt_overrides_private_data.c). */
+extern struct npt_dispatch_idxgiobject_overrides npt_idxgiobject_overrides;
+extern struct npt_dispatch_id3d11devicechild_overrides
+   npt_id3d11devicechild_overrides;
+extern struct npt_dispatch_id3d11videodevice_overrides
+   npt_id3d11videodevice_overrides;
+extern struct npt_dispatch_id3d12object_overrides npt_id3d12object_overrides;
+HRESULT
+npt_override_ID3D11Device_SetPrivateDataInterface(
+   struct npt_dispatch_context *ctx,
+   struct npt_command_ID3D11Device_SetPrivateDataInterface *args,
+   PFN_ID3D11Device_SetPrivateDataInterface original);
+
 /* ID3D12Device: the shared-HANDLE rejections plus the FEATURE_LEVELS blob
  * repack (npt_overrides_d3d12_device.c). */
 extern struct npt_dispatch_id3d12device_overrides npt_id3d12device_overrides;

@@ -132,6 +132,7 @@ struct npt_dispatch_idxgiresource1_overrides npt_idxgiresource1_overrides = {
 
 struct npt_dispatch_id3d11device_overrides npt_id3d11device_overrides = {
    .OpenSharedResource = reject_ID3D11Device_OpenSharedResource,
+   .SetPrivateDataInterface = npt_override_ID3D11Device_SetPrivateDataInterface,
 };
 
 struct npt_dispatch_id3d11device1_overrides npt_id3d11device1_overrides = {

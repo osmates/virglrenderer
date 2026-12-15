@@ -198,7 +198,7 @@ npt_context_unpin_resource(struct npt_context *ctx, struct npt_resource *res)
 
 /* Overrides are set only where the default dispatcher cannot cope:
  * top-level functions (no _self for dlsym to bind against),
- * shared-HANDLE rejection, and feedback lifecycle hooks.  All other
+ * refusals, and feedback lifecycle hooks.  All other
  * dispatch slots stay NULL and fall through. */
 static void
 npt_context_init_dispatch(struct npt_context *ctx)
@@ -212,12 +212,16 @@ npt_context_init_dispatch(struct npt_context *ctx)
    d->encoder = &ctx->encoder;
 
    d->toplevel_dispatch_overrides = &npt_toplevel_overrides;
+   d->idxgiobject_dispatch_overrides = &npt_idxgiobject_overrides;
    d->idxgiresource_dispatch_overrides = &npt_idxgiresource_overrides;
    d->idxgiresource1_dispatch_overrides = &npt_idxgiresource1_overrides;
    d->id3d11device_dispatch_overrides = &npt_id3d11device_overrides;
    d->id3d11device1_dispatch_overrides = &npt_id3d11device1_overrides;
    d->id3d11device5_dispatch_overrides = &npt_id3d11device5_overrides;
    d->id3d11fence_dispatch_overrides = &npt_id3d11fence_overrides;
+   d->id3d11devicechild_dispatch_overrides = &npt_id3d11devicechild_overrides;
+   d->id3d11videodevice_dispatch_overrides = &npt_id3d11videodevice_overrides;
+   d->id3d12object_dispatch_overrides = &npt_id3d12object_overrides;
    d->id3d12device_dispatch_overrides = &npt_id3d12device_overrides;
    d->id3d12device2_dispatch_overrides = &npt_id3d12device2_overrides;
    d->id3d11devicecontext_dispatch_overrides = &npt_query_dc_overrides;
