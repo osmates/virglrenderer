@@ -226,11 +226,31 @@ npt_feedback_slot_ptr(struct npt_resource *res, uint32_t offset, uint32_t size)
 
 /* Forward decls for the type dispatch below. */
 static bool
-npt_feedback_query_poll_one(struct npt_context *ctx,
-                            struct npt_feedback_entry *entry);
+npt_feedback_query_poll_one(struct npt_feedback_entry *entry,
+                            struct npt_query_feedback_slot *slot);
 static bool
-npt_feedback_fence_poll_one(struct npt_context *ctx,
-                            struct npt_feedback_entry *entry);
+npt_feedback_fence_poll_one(struct npt_feedback_entry *entry,
+                            struct npt_d3d11_fence_feedback_slot *slot);
+
+/* Caller holds feedback state lock.  Whether the entry owes no more polls. */
+static bool
+npt_feedback_poll_one(struct npt_context *ctx, struct npt_feedback_entry *entry)
+{
+   struct npt_resource *res =
+      npt_context_pin_shm_resource(ctx, entry->fb_res_id);
+   if (!res)
+      return false;
+
+   bool done = false;
+   void *slot = npt_feedback_slot_ptr(res, entry->fb_offset, entry->slot_size);
+   if (slot)
+      done = entry->type == NPT_FEEDBACK_TYPE_QUERY
+                ? npt_feedback_query_poll_one(entry, slot)
+                : npt_feedback_fence_poll_one(entry, slot);
+
+   npt_context_unpin_resource(ctx, res);
+   return done;
+}
 
 void
 npt_feedback_poll(struct npt_context *ctx, uint32_t *skip)
@@ -276,11 +296,9 @@ npt_feedback_poll_interval(struct npt_context *ctx, uint64_t min_interval_ns)
       bool remove = false;
       switch (entry->type) {
       case NPT_FEEDBACK_TYPE_QUERY:
-         remove = npt_feedback_query_poll_one(ctx, entry);
-         break;
       case NPT_FEEDBACK_TYPE_FENCE:
       case NPT_FEEDBACK_TYPE_FENCE12:
-         remove = npt_feedback_fence_poll_one(ctx, entry);
+         remove = npt_feedback_poll_one(ctx, entry);
          break;
       default:
          /* Unknown type: drop from pending so we don't spin; the
@@ -308,20 +326,14 @@ npt_feedback_poll_interval(struct npt_context *ctx, uint64_t min_interval_ns)
 
 /* Caller holds feedback state lock. */
 static bool
-npt_feedback_query_poll_one(struct npt_context *ctx,
-                            struct npt_feedback_entry *entry)
+npt_feedback_query_poll_one(struct npt_feedback_entry *entry,
+                            struct npt_query_feedback_slot *slot)
 {
    if (!entry->host_ctx || !entry->host_obj)
       return false;
-   if (!entry->fb_res_id || !entry->cookie /* query_data_size */)
+   if (!entry->cookie /* query_data_size */)
       return false;
    if (entry->cookie > NPT_QUERY_FEEDBACK_SLOT_RESULT)
-      return false;
-
-   struct npt_resource *res = npt_context_get_resource(ctx, entry->fb_res_id);
-   struct npt_query_feedback_slot *slot =
-      npt_feedback_slot_ptr(res, entry->fb_offset, sizeof(*slot));
-   if (!slot)
       return false;
 
    /* PIPELINE_STATISTICS is 88 bytes; the slot caps result room.  Zeroed:
@@ -585,19 +597,13 @@ npt_feedback_fence_mark_signal(struct npt_context *ctx, void *host_fence,
  * and lets pending_count reach zero, which is what a ring thread needs
  * to park rather than poll. */
 static bool
-npt_feedback_fence_poll_one(struct npt_context *ctx,
-                            struct npt_feedback_entry *entry)
+npt_feedback_fence_poll_one(struct npt_feedback_entry *entry,
+                            struct npt_d3d11_fence_feedback_slot *slot)
 {
    /* Entries reach pending only via the Signal hook, which always
     * resolves host_obj first.  An unresolved entry here would be a
     * Signal-hook bug; defensively skip. */
-   if (!entry->host_obj || !entry->fb_res_id)
-      return false;
-
-   struct npt_resource *res = npt_context_get_resource(ctx, entry->fb_res_id);
-   struct npt_d3d11_fence_feedback_slot *slot =
-      npt_feedback_slot_ptr(res, entry->fb_offset, sizeof(*slot));
-   if (!slot)
+   if (!entry->host_obj)
       return false;
 
    /* The substrate poll holds st->mutex across this call so no two

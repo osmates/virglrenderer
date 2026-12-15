@@ -71,7 +71,7 @@ npt_dispatch_set_reply_stream(struct npt_context *ctx,
    if (npt_cs_decoder_get_fatal(dec))
       return;
 
-   struct npt_resource *res = npt_context_get_resource(ctx, cmd.res_id);
+   struct npt_resource *res = npt_context_pin_shm_resource(ctx, cmd.res_id);
    if (!res) {
       npt_log("set_reply_stream: invalid resource %u", cmd.res_id);
       npt_cs_decoder_set_fatal(dec);
@@ -454,12 +454,13 @@ npt_dispatch_execute_command_stream(struct npt_context *ctx,
       return;
    }
 
-   struct npt_resource *res = npt_context_get_resource(ctx, cmd.res_id);
-   if (!res || res->fd_type != VIRGL_RESOURCE_FD_SHM ||
-       cmd.size > res->size || cmd.offset > res->size - cmd.size) {
+   struct npt_resource *res = npt_context_pin_shm_resource(ctx, cmd.res_id);
+   if (!res || cmd.size > res->size || cmd.offset > res->size - cmd.size) {
       npt_log("execute_command_stream: invalid resource/range "
               "res=%u offset=%u size=%u", cmd.res_id, cmd.offset, cmd.size);
       npt_cs_decoder_set_fatal(dec);
+      if (res)
+         npt_context_unpin_resource(ctx, res);
       return;
    }
 
@@ -474,6 +475,7 @@ npt_dispatch_execute_command_stream(struct npt_context *ctx,
    }
 
    npt_cs_decoder_restore_state(dec);
+   npt_context_unpin_resource(ctx, res);
 }
 
 static void

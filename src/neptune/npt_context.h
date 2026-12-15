@@ -81,9 +81,9 @@ struct npt_resource {
     * no D3D library: its memory may go, zeroed, to a later blob. */
    bool recyclable;
 
-   /* Users of u.data that outlive a resource_mutex section: live
-    * ID3D12Heap imports aliasing it, an import in progress, and a
-    * MAP/UNMAP copying through it.  DESTROY_RESOURCE is a virtio control
+   /* Users of u.data or u.fd that outlive a resource_mutex section:
+    * live ID3D12Heap imports aliasing it, an import in progress, a
+    * reply stream, and commands reading or writing it.  DESTROY_RESOURCE is a virtio control
     * command, not ordered against ring commands, so it can arrive while
     * any of these runs.  While nonzero the mapping must NOT be munmapped:
     * destroy marks the entry `zombie` instead and the last unpin
@@ -438,10 +438,13 @@ npt_context_destroy_resource(struct npt_context *ctx, uint32_t res_id);
 void
 npt_context_free_detached_resource(struct npt_resource *res);
 
-/* Look up an SHM resource with a mapping and pin it inside one
- * resource_mutex section, so a concurrent destroy cannot free it between
- * the lookup and the pin.  NULL if absent or not mapped SHM.  Balanced by
- * npt_context_unpin_resource. */
+/* Look up a resource and pin it inside one resource_mutex section, so a
+ * concurrent destroy cannot free it between the lookup and the pin.  NULL
+ * if absent.  Balanced by npt_context_unpin_resource. */
+struct npt_resource *
+npt_context_pin_resource(struct npt_context *ctx, uint32_t res_id);
+
+/* The same, NULL also if the resource is not mapped SHM. */
 struct npt_resource *
 npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id);
 
@@ -450,6 +453,8 @@ npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id);
 void
 npt_context_unpin_resource(struct npt_context *ctx, struct npt_resource *res);
 
+/* For the context thread only: it alone destroys resources.  Any other
+ * thread pins. */
 static inline struct npt_resource *
 npt_context_get_resource(struct npt_context *ctx, uint32_t res_id)
 {

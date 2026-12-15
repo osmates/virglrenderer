@@ -39,11 +39,13 @@ struct npt_dispatch_context;
 
 struct npt_cs_encoder {
    bool *fatal_error;
+   struct npt_context *ctx;
 
    mtx_t mutex;
 
+   /* Holds a pin on the resource. */
    struct {
-      const struct npt_resource *resource;
+      struct npt_resource *resource;
       size_t offset;
       size_t size;
       bool busy;
@@ -54,19 +56,18 @@ struct npt_cs_encoder {
 };
 
 static inline int
-npt_cs_encoder_init(struct npt_cs_encoder *enc, bool *fatal_error)
+npt_cs_encoder_init(struct npt_cs_encoder *enc, struct npt_context *ctx,
+                    bool *fatal_error)
 {
    memset(enc, 0, sizeof(*enc));
+   enc->ctx = ctx;
    enc->fatal_error = fatal_error;
 
    return mtx_init(&enc->mutex, mtx_plain);
 }
 
-static inline void
-npt_cs_encoder_fini(struct npt_cs_encoder *enc)
-{
-   mtx_destroy(&enc->mutex);
-}
+void
+npt_cs_encoder_fini(struct npt_cs_encoder *enc);
 
 static inline void
 npt_cs_encoder_set_fatal(const struct npt_cs_encoder *enc)
@@ -74,9 +75,10 @@ npt_cs_encoder_set_fatal(const struct npt_cs_encoder *enc)
    *enc->fatal_error = true;
 }
 
+/* Takes over the caller's pin on `res`, whatever the outcome. */
 void
 npt_cs_encoder_set_stream_locked(struct npt_cs_encoder *enc,
-                                 const struct npt_resource *res,
+                                 struct npt_resource *res,
                                  size_t offset,
                                  size_t size);
 
@@ -85,7 +87,7 @@ npt_cs_encoder_seek_stream_locked(struct npt_cs_encoder *enc, size_t pos);
 
 static inline void
 npt_cs_encoder_set_stream(struct npt_cs_encoder *enc,
-                          const struct npt_resource *res,
+                          struct npt_resource *res,
                           size_t offset,
                           size_t size)
 {

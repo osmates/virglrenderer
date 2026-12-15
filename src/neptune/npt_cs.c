@@ -11,12 +11,23 @@
 #include "npt_context.h"
 
 void
+npt_cs_encoder_fini(struct npt_cs_encoder *enc)
+{
+   npt_cs_encoder_set_stream_locked(enc, NULL, 0, 0);
+   mtx_destroy(&enc->mutex);
+}
+
+void
 npt_cs_encoder_set_stream_locked(struct npt_cs_encoder *enc,
-                                 const struct npt_resource *res,
+                                 struct npt_resource *res,
                                  size_t offset,
                                  size_t size)
 {
+   struct npt_resource *old = enc->stream.resource;
+
    if (!res) {
+      if (old)
+         npt_context_unpin_resource(enc->ctx, old);
       memset(&enc->stream, 0, sizeof(enc->stream));
       enc->cur = NULL;
       enc->end = NULL;
@@ -28,9 +39,12 @@ npt_cs_encoder_set_stream_locked(struct npt_cs_encoder *enc,
          "failed to set the reply stream: offset(%zu) + size(%zu) exceeds res size(%zu)",
          offset, size, res->size);
       npt_cs_encoder_set_fatal(enc);
+      npt_context_unpin_resource(enc->ctx, res);
       return;
    }
 
+   if (old)
+      npt_context_unpin_resource(enc->ctx, old);
    enc->stream.resource = res;
    enc->stream.offset = offset;
    enc->stream.size = size;

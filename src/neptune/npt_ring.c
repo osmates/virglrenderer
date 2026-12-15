@@ -159,7 +159,7 @@ npt_ring_create(const struct npt_ring_layout *layout,
    if (npt_cs_decoder_init(&ring->decoder, &ctx->cs_fatal_error))
       goto err_cs_decoder_init;
 
-   if (npt_cs_encoder_init(&ring->encoder, &ctx->cs_fatal_error))
+   if (npt_cs_encoder_init(&ring->encoder, ctx, &ctx->cs_fatal_error))
       goto err_cs_encoder_init;
 
    npt_ring_init_dispatch(ring, ctx);

@@ -163,18 +163,27 @@ npt_context_free_detached_resource(struct npt_resource *res)
 }
 
 struct npt_resource *
-npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id)
+npt_context_pin_resource(struct npt_context *ctx, uint32_t res_id)
 {
    mtx_lock(&ctx->resource_mutex);
    const struct hash_entry *entry =
       _mesa_hash_table_search(ctx->resource_table, &res_id);
    struct npt_resource *res = entry ? entry->data : NULL;
-   if (res && res->fd_type == VIRGL_RESOURCE_FD_SHM && res->u.data)
+   if (res)
       res->pin_count++;
-   else
-      res = NULL;
    mtx_unlock(&ctx->resource_mutex);
 
+   return res;
+}
+
+struct npt_resource *
+npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id)
+{
+   struct npt_resource *res = npt_context_pin_resource(ctx, res_id);
+   if (res && (res->fd_type != VIRGL_RESOURCE_FD_SHM || !res->u.data)) {
+      npt_context_unpin_resource(ctx, res);
+      return NULL;
+   }
    return res;
 }
 
@@ -1833,7 +1842,7 @@ npt_context_create(uint32_t ctx_id,
    if (!ctx->identity_table)
       goto err_identity_table;
 
-   if (npt_cs_encoder_init(&ctx->encoder, &ctx->cs_fatal_error))
+   if (npt_cs_encoder_init(&ctx->encoder, ctx, &ctx->cs_fatal_error))
       goto err_encoder;
 
    if (npt_cs_decoder_init(&ctx->decoder, &ctx->cs_fatal_error))

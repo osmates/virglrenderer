@@ -128,9 +128,9 @@ npt_shared_export_handle(struct npt_context *ctx, uint64_t blob_id,
       npt_shared_dxgi_to_virgl_format(desc->meta.dxgi_format);
 
    /* Publish the export-level facts into the exporter's shmem window. */
-   struct npt_resource *data_res = npt_context_get_resource(ctx, data_res_id);
-   if (!data_res || data_res->fd_type != VIRGL_RESOURCE_FD_SHM ||
-       !data_res->u.data) {
+   struct npt_resource *data_res =
+      npt_context_pin_shm_resource(ctx, data_res_id);
+   if (!data_res) {
       npt_log("shared: export: data resource %u not found", data_res_id);
       return NPT_E_INVALIDARG;
    }
@@ -139,9 +139,11 @@ npt_shared_export_handle(struct npt_context *ctx, uint64_t blob_id,
    if ((uint64_t)data_off + sizeof(info) > data_res->size) {
       npt_log("shared: export: data_off=%u overruns res size=%zu",
               data_off, data_res->size);
+      npt_context_unpin_resource(ctx, data_res);
       return NPT_E_INVALIDARG;
    }
    memcpy((uint8_t *)data_res->u.data + data_off, &info, sizeof(info));
+   npt_context_unpin_resource(ctx, data_res);
 
    /* Stage the pending blob the guest KMD claims via
     * RESOURCE_CREATE_BLOB(HOST3D, blob_id).  The table takes fd
@@ -279,7 +281,7 @@ npt_shared_open_res(struct npt_context *ctx, uint64_t device_id,
     * immediately (the blob create recorded it). */
    struct npt_resource *res = NULL;
    for (int waited_ms = 0;; waited_ms += NPT_SHARED_ATTACH_POLL_MS) {
-      res = npt_context_get_resource(ctx, cmd->res_id);
+      res = npt_context_pin_resource(ctx, cmd->res_id);
       if (res || waited_ms >= NPT_SHARED_ATTACH_WAIT_MS)
          break;
       thrd_sleep(&(struct timespec){
@@ -288,8 +290,17 @@ npt_shared_open_res(struct npt_context *ctx, uint64_t device_id,
    if (!res || res->fd_type != NPT_SHARED_FD_TYPE || res->u.fd < 0) {
       npt_log("shared: open: res_id %u not attached (found=%d type=%d)",
               cmd->res_id, res != NULL, res ? (int)res->fd_type : -1);
+      if (res)
+         npt_context_unpin_resource(ctx, res);
       return NPT_E_INVALIDARG;
    }
+
+   /* The import dup()s the fd internally; hold our own reference so a
+    * concurrent resource destroy can't invalidate it mid-call. */
+   const int import_fd = dup(res->u.fd);
+   npt_context_unpin_resource(ctx, res);
+   if (import_fd < 0)
+      return NPT_E_FAIL;
 
    /* Rebuild the exporter's descriptor around our own fd reference. */
    dxn_shared_texture desc;
@@ -315,11 +326,7 @@ npt_shared_open_res(struct npt_context *ctx, uint64_t device_id,
    }
    desc.size = cmd->export_info.allocation_size;
 
-   /* The import dup()s the fd internally; hold our own reference so a
-    * concurrent resource destroy can't invalidate res->u.fd mid-call. */
-   desc.fd = dup(res->u.fd);
-   if (desc.fd < 0)
-      return NPT_E_FAIL;
+   desc.fd = import_fd;
 
    void *texture = NULL;
    HRESULT hr;
