@@ -33,11 +33,14 @@ struct npt_event_fd {
 struct npt_event_proxy {
    uint64_t token;               /* guest HANDLE = (uintptr_t)HANDLE */
    struct npt_event_fd proxy;
-   /* +1 per REGISTER_EVENT, +1 per outstanding ARM.  Proxy stays
+   /* +1 while registered, +1 per outstanding ARM.  Proxy stays
     * alive until both drop, so a late SetEvent after RELEASE_EVENT
     * doesn't hit EBADF and the in-flight dup_fd can still observe
     * the signal. */
    uint32_t refcount;
+   /* REGISTER_EVENTs not yet matched by a RELEASE_EVENT.  Together they
+    * hold one reference, so a RELEASE_EVENT never drops an ARM's. */
+   uint32_t registrations;
 };
 
 struct npt_event_pending_arm {
@@ -82,7 +85,7 @@ struct npt_event_pending_fence {
 bool npt_event_init(struct npt_context *ctx);
 void npt_event_fini(struct npt_context *ctx);
 
-/* Idempotent: re-register just bumps the refcount. */
+/* A token registered again needs as many releases. */
 void npt_event_register(struct npt_context *ctx, uint64_t token);
 
 /* False if token isn't registered or dup/alloc fails. */

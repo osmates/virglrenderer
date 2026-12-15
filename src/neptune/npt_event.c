@@ -278,18 +278,12 @@ npt_event_proxy_unref_locked(struct npt_context *ctx,
                              struct npt_event_proxy *pr,
                              struct hash_entry *e);
 
-/* Create + insert a proxy at `initial_refcount`.  Caller holds event_mutex.
- * REGISTER_EVENT passes 1 (the registration reference).  A lazy create from
- * npt_event_arm passes 0 so ONLY the arm's reference holds the proxy: ARM and
- * its REGISTER_EVENT travel on different host channels (a per-event ring vs
- * the renderer command stream) and can be decoded out of order.  If ARM lands
- * first and took a registration reference too, the later REGISTER_EVENT would
- * add a second one that the guest's single RELEASE_EVENT never balances,
- * leaking the proxy.  With 0 here, REGISTER always contributes exactly one
- * registration reference regardless of arrival order. */
+/* Create + insert a proxy with no reference; the caller, who holds
+ * event_mutex, takes the first.  ARM and its REGISTER_EVENT travel on
+ * different host channels (a per-event ring vs the renderer command stream)
+ * and can be decoded out of order, so either may create the proxy. */
 static struct npt_event_proxy *
-event_proxy_create_locked(struct npt_context *ctx, uint64_t token,
-                          uint32_t initial_refcount)
+event_proxy_create_locked(struct npt_context *ctx, uint64_t token)
 {
    struct npt_event_fd hfd;
    event_fd_init_invalid(&hfd);
@@ -302,9 +296,8 @@ event_proxy_create_locked(struct npt_context *ctx, uint64_t token,
       event_fd_destroy(&hfd);
       return NULL;
    }
-   pr->token    = token;
-   pr->proxy    = hfd;
-   pr->refcount = initial_refcount;
+   pr->token = token;
+   pr->proxy = hfd;
    /* Key points into pr->token so the hash key stays valid for pr's
     * lifetime. */
    _mesa_hash_table_insert_pre_hashed(ctx->event_proxies,
@@ -321,12 +314,10 @@ npt_event_register(struct npt_context *ctx, uint64_t token)
 
    mtx_lock(&ctx->event_mutex);
    struct npt_event_proxy *pr = lookup_locked(ctx, token);
-   if (pr) {
+   if (!pr)
+      pr = event_proxy_create_locked(ctx, token);
+   if (pr && pr->registrations < UINT32_MAX && !pr->registrations++)
       pr->refcount++;
-      mtx_unlock(&ctx->event_mutex);
-      return;
-   }
-   event_proxy_create_locked(ctx, token, /*initial_refcount=*/1);
    mtx_unlock(&ctx->event_mutex);
 }
 
@@ -370,9 +361,7 @@ npt_event_arm(struct npt_context *ctx, uint64_t token, uint32_t ring_idx)
    mtx_lock(&ctx->event_mutex);
    struct npt_event_proxy *pr = lookup_locked(ctx, token);
    if (!pr) {
-      /* Lazy-create for an ARM that beat its REGISTER_EVENT, WITHOUT a
-       * registration reference — the arm reference taken below holds it. */
-      pr = event_proxy_create_locked(ctx, token, /*initial_refcount=*/0);
+      pr = event_proxy_create_locked(ctx, token);
       if (!pr) {
          mtx_unlock(&ctx->event_mutex);
          return false;
@@ -543,11 +532,9 @@ npt_event_release(struct npt_context *ctx, uint64_t token)
    struct hash_entry *e =
       _mesa_hash_table_search_pre_hashed(ctx->event_proxies,
                                          tok_hash(&token), &token);
-   if (!e) {
-      mtx_unlock(&ctx->event_mutex);
-      return;
-   }
-   npt_event_proxy_unref_locked(ctx, e->data, e);
+   struct npt_event_proxy *pr = e ? e->data : NULL;
+   if (pr && pr->registrations && !--pr->registrations)
+      npt_event_proxy_unref_locked(ctx, pr, e);
    mtx_unlock(&ctx->event_mutex);
 }
 
