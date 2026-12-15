@@ -195,9 +195,28 @@ fake_get_completed_value(void *self)
    return 7;
 }
 
+static D3D11_DEVICE_CONTEXT_TYPE NPT_STDMETHODCALLTYPE
+fake_get_type(void *self)
+{
+   (void)self;
+   return D3D11_DEVICE_CONTEXT_IMMEDIATE;
+}
+
+static HRESULT NPT_STDMETHODCALLTYPE
+fake_get_data(void *self, void *query, void *data, UINT size, UINT flags)
+{
+   (void)query;
+   (void)flags;
+   fake_hold(self);
+   memset(data, 1, size);
+   return 0;
+}
+
 static void *const context_vtbl[] = {
    [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
    [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D11DeviceContext_GetType] = (void *)fake_get_type,
+   [NPT_VTBL_ID3D11DeviceContext_GetData] = (void *)fake_get_data,
    [NPT_VTBL_ID3D11DeviceContext_Flush] = (void *)fake_flush,
 };
 
@@ -411,6 +430,31 @@ test_feedback_poll_outlives_its_slot(void)
 }
 
 static int
+test_query_poll_outlives_its_context(void)
+{
+   struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+   EXPECT(ctx && make_shm(ctx, DATA_SHM_ID));
+   struct fake *ended_on = new_fake(context_vtbl, false);
+   struct fake *query = new_fake(fence_vtbl, false);
+   npt_context_register_object(ctx, 20, ended_on,
+                               NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+   npt_context_register_object(ctx, 21, query, NPT_OBJECT_TYPE_ID3D11QUERY);
+   npt_feedback_query_register(ctx, 21, DATA_SHM_ID, 0, 4);
+   npt_feedback_query_mark_end(ctx, ended_on, query);
+
+   npt_context_release_object_ordered(ctx, 20, NULL, 0);
+   npt_feedback_poll_interval(ctx, 0);
+   EXPECT(atomic_load(&left));
+
+   atomic_store(&freed, 0);
+   npt_feedback_query_register(ctx, 21, DATA_SHM_ID, 0, 4);
+   EXPECT(atomic_load(&freed));
+
+   npt_context_destroy(ctx);
+   return 1;
+}
+
+static int
 test_object_released_under_a_call(void)
 {
    struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
@@ -507,6 +551,7 @@ main(void)
    RUN_TEST(test_context_destroyed_under_a_peer_wait);
    RUN_TEST(test_command_stream_outlives_its_memory);
    RUN_TEST(test_feedback_poll_outlives_its_slot);
+   RUN_TEST(test_query_poll_outlives_its_context);
    RUN_TEST(test_reply_stream_set_while_its_memory_goes);
    RUN_TEST(test_object_released_under_a_call);
    printf("%d/%d passed\n", tests_run - tests_failed, tests_run);

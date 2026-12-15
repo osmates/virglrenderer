@@ -66,7 +66,10 @@ npt_feedback_fini(struct npt_context *ctx)
 
    mtx_lock(&st->mutex);
    hash_table_foreach(st->table, e) {
-      free(e->data);
+      struct npt_feedback_entry *entry = e->data;
+      if (entry->host_ctx)
+         npt_com_release(entry->host_ctx);
+      free(entry);
    }
    _mesa_hash_table_destroy(st->table, NULL);
    st->table = NULL;
@@ -152,31 +155,16 @@ npt_feedback_register_locked(struct npt_context *ctx,
    if (!st->table)
       return NULL;
 
+   npt_feedback_unregister(ctx, obj_id);
+
    mtx_lock(&st->mutex);
-   struct npt_feedback_entry *entry = npt_feedback_lookup_locked(ctx, obj_id);
-   if (entry) {
-      /* Re-register: drop pending state and refresh slot info.
-       * Clear type-specific fields so a stale resolve from the
-       * previous registration can't leak through. */
-      npt_feedback_clear_pending_locked(ctx, entry);
-      entry->type = type;
-      entry->fb_res_id = fb_res_id;
-      entry->fb_offset = fb_offset;
-      entry->slot_size = slot_size;
-      entry->host_obj = NULL;
-      entry->host_ctx = NULL;
-      entry->cookie = 0;
-      entry->version = 0;
-      entry->target_value = 0;
-      entry->published_high = 0;
-      entry->persistent = false;
-      entry->rewound = false;
-      /* Keep mutex held: caller sets type-specific fields then calls
-       * npt_feedback_state_unlock. */
-      return entry;
+   /* Two rings registering one object at once: the first stands. */
+   if (npt_feedback_lookup_locked(ctx, obj_id)) {
+      mtx_unlock(&st->mutex);
+      return NULL;
    }
 
-   entry = calloc(1, sizeof(*entry));
+   struct npt_feedback_entry *entry = calloc(1, sizeof(*entry));
    if (!entry) {
       mtx_unlock(&st->mutex);
       npt_log("feedback: OOM registering obj 0x%" PRIx64 " type=%u",
@@ -203,15 +191,21 @@ npt_feedback_unregister(struct npt_context *ctx, uint64_t obj_id)
    if (!st->table)
       return;
 
+   void *host_ctx = NULL;
    mtx_lock(&st->mutex);
    struct hash_entry *e = _mesa_hash_table_search(st->table, &obj_id);
    if (e) {
       struct npt_feedback_entry *entry = e->data;
+      host_ctx = entry->host_ctx;
       npt_feedback_clear_pending_locked(ctx, entry);
       _mesa_hash_table_remove(st->table, e);
       free(entry);
    }
    mtx_unlock(&st->mutex);
+
+   /* It may be the device's last, and that waits for the GPU. */
+   if (host_ctx)
+      npt_com_release(host_ctx);
 }
 
 void *
@@ -396,8 +390,8 @@ npt_feedback_query_register(struct npt_context *ctx,
 /* The context the poll calls GetData on.  End may arrive on a deferred
  * context, but GetData is only valid on an immediate context and returns
  * no result on a deferred one, so a deferred context resolves to its
- * device's immediate context.  The immediate context lives as long as
- * the device, like the raw host_ctx pointer kept here. */
+ * device's immediate context.  The caller owns a reference to it: a query
+ * keeps neither its device nor the device it was ended on. */
 static void *
 npt_feedback_query_poll_ctx(void *host_ctx)
 {
@@ -405,8 +399,10 @@ npt_feedback_query_poll_ctx(void *host_ctx)
       NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext_GetType,
                         npt_com_vtable(host_ctx),
                         NPT_VTBL_ID3D11DeviceContext_GetType);
-   if (get_type(host_ctx) != D3D11_DEVICE_CONTEXT_DEFERRED)
+   if (get_type(host_ctx) != D3D11_DEVICE_CONTEXT_DEFERRED) {
+      npt_com_add_ref(host_ctx);
       return host_ctx;
+   }
 
    ID3D11Device *device = NULL;
    PFN_ID3D11DeviceChild_GetDevice get_dev =
@@ -422,8 +418,6 @@ npt_feedback_query_poll_ctx(void *host_ctx)
                         npt_com_vtable(device),
                         NPT_VTBL_ID3D11Device_GetImmediateContext);
    get_imm(device, &imm);
-   if (imm)
-      npt_com_release(imm);
    npt_com_release(device);
    return imm;
 }
