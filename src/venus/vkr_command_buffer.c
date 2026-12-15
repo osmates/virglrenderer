@@ -847,8 +847,9 @@ static void
 vkr_dispatch_vkCmdDrawMultiEXT(UNUSED struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdDrawMultiEXT *args)
 {
+   /* The stride is the guest's array's; the decoded one is packed. */
    VKR_CMD_CALL(CmdDrawMultiEXT, args, args->drawCount, args->pVertexInfo,
-                args->instanceCount, args->firstInstance, args->stride);
+                args->instanceCount, args->firstInstance, sizeof(*args->pVertexInfo));
 }
 
 static void
@@ -856,7 +857,7 @@ vkr_dispatch_vkCmdDrawMultiIndexedEXT(UNUSED struct vn_dispatch_context *dispatc
                                       struct vn_command_vkCmdDrawMultiIndexedEXT *args)
 {
    VKR_CMD_CALL(CmdDrawMultiIndexedEXT, args, args->drawCount, args->pIndexInfo,
-                args->instanceCount, args->firstInstance, args->stride,
+                args->instanceCount, args->firstInstance, sizeof(*args->pIndexInfo),
                 args->pVertexOffset);
 }
 
