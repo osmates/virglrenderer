@@ -263,9 +263,7 @@ npt_shared_open_res(struct npt_context *ctx, uint64_t device_id,
     * ID3D11Device::OpenSharedResource, and its vtable holds an unrelated
     * method at that slot.  Pick the family from the object table, keeping
     * a typed lookup in each branch so a non-device id reaches neither
-    * call.  Only a definitely-D3D12 device takes the D3D12 branch: a
-    * device registered under no precise type answers to both queries, and
-    * D3D11 is the default family. */
+    * call. */
    const bool is_d3d12 =
       npt_context_object_is(ctx, device_id, NPT_OBJECT_TYPE_ID3D12DEVICE) &&
       !npt_context_object_is(ctx, device_id, NPT_OBJECT_TYPE_ID3D11DEVICE);

@@ -29,23 +29,13 @@
  * D3D12 resource the guest maps directly, non-zero the ID3D11DeviceContext
  * to map it through.  Each family keeps an unrelated method at the slots
  * the other's path calls (ID3D12Resource::Map is slot 8, SetEvictionPriority
- * on an ID3D11Resource), so a family disagreeing with what the resource is
- * would call the wrong method and report nothing.  The caller's choice
- * still selects -- a resource registered under no precise type answers to
- * either family -- and the object table only vetoes a definite
- * contradiction. */
-static bool
-npt_resource_family_matches(struct npt_context *ctx, uint64_t resource_id,
-                            bool d3d11, const char *what)
+ * on an ID3D11Resource), so the resource is looked up as that family's. */
+static void *
+npt_resource_lookup(struct npt_context *ctx, uint64_t resource_id, bool d3d11)
 {
-   const npt_object_type want = d3d11 ? NPT_OBJECT_TYPE_ID3D11RESOURCE
-                                      : NPT_OBJECT_TYPE_ID3D12RESOURCE;
-   if (npt_context_object_is(ctx, resource_id, want))
-      return true;
-
-   npt_log("%s: resource 0x%" PRIx64 " is not a D3D%s resource", what,
-           resource_id, d3d11 ? "11" : "12");
-   return false;
+   return npt_context_lookup_object(ctx, NULL, resource_id,
+                                    d3d11 ? NPT_OBJECT_TYPE_ID3D11RESOURCE
+                                          : NPT_OBJECT_TYPE_ID3D12RESOURCE);
 }
 
 /* True on the 1st, 2nd, 4th, 8th... refusal, so a guest repeating one
@@ -219,8 +209,9 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
                     uint32_t box_right, uint32_t box_bottom, uint32_t box_back,
                     const void *payload)
 {
-   void *resource = npt_context_lookup_object(ctx, NULL, resource_id,
-                                              NPT_OBJECT_TYPE_IUNKNOWN);
+   const bool d3d12 =
+      npt_context_object_is(ctx, resource_id, NPT_OBJECT_TYPE_ID3D12RESOURCE);
+   void *resource = npt_resource_lookup(ctx, resource_id, !d3d12);
    if (!resource) {
       npt_log("resource_update: NULL resource");
       return;
@@ -234,11 +225,6 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
                    box_front >= box_back))
       return;
 
-   const bool d3d12 =
-      npt_context_object_is(ctx, resource_id, NPT_OBJECT_TYPE_ID3D12RESOURCE);
-   if (!d3d12 && !npt_resource_family_matches(ctx, resource_id, true,
-                                              "resource_update"))
-      return;
    struct npt_subresource_shape shape;
    uint64_t extent = 0;
    const bool known =
@@ -493,15 +479,11 @@ npt_resource_map_pinned(struct npt_context *ctx,
    *out_mapped_size = 0;
    *out_external_cookie = NPT_EXTERNAL_COOKIE_NONE;
 
-   void *resource = npt_context_lookup_object(ctx, NULL, resource_id,
-                                              NPT_OBJECT_TYPE_IUNKNOWN);
+   void *resource = npt_resource_lookup(ctx, resource_id, context_id != 0);
    if (!resource) {
       npt_log("map_resource: NULL resource");
-      return NPT_E_FAIL;
-   }
-   if (!npt_resource_family_matches(ctx, resource_id, context_id != 0,
-                                    "map_resource"))
       return NPT_E_INVALIDARG;
+   }
 
    if ((uint64_t)shmem_offset >= shmem_res->size) {
       npt_log("map_resource: shmem_offset %u exceeds shmem size %zu",
@@ -723,15 +705,11 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
          npt_log("unmap_resource: access_flags path requires context_id");
          return NPT_E_FAIL;
       }
-      void *resource = npt_context_lookup_object(ctx, NULL, resource_id,
-                                                 NPT_OBJECT_TYPE_IUNKNOWN);
+      void *resource = npt_resource_lookup(ctx, resource_id, true);
       if (!resource) {
          npt_log("unmap_resource: NULL resource");
-         return NPT_E_FAIL;
-      }
-      if (!npt_resource_family_matches(ctx, resource_id, true,
-                                       "unmap_resource"))
          return NPT_E_INVALIDARG;
+      }
       struct npt_subresource_shape shape;
       if (!npt_d3d11_subresource_shape(resource, subresource, &shape)) {
          npt_log("unmap_resource: resource 0x%" PRIx64 " has no "

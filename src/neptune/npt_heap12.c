@@ -126,7 +126,6 @@ npt_heap12_open_host_heap(void *device, struct npt_resource *res,
 
 static HRESULT
 npt_heap12_create_from_shmem(struct npt_context *ctx,
-                             struct npt_cs_decoder *dec,
                              const struct npt_cmd_create_heap_from_shmem *cmd)
 {
    const uint64_t device_id = cmd->header.object_id;
@@ -169,8 +168,8 @@ npt_heap12_create_from_shmem(struct npt_context *ctx,
       goto err_unpin;
    }
 
-   void *device = npt_context_lookup_object(ctx, dec, device_id,
-                                            NPT_OBJECT_TYPE_IUNKNOWN);
+   void *device = npt_context_lookup_object(ctx, NULL, device_id,
+                                            NPT_OBJECT_TYPE_ID3D12DEVICE);
    if (!device) {
       npt_log("create_heap_from_shmem: device id 0x%016" PRIx64
               " not registered", device_id);
@@ -236,7 +235,7 @@ npt_dispatch_create_heap_from_shmem(struct npt_context *ctx,
    if (npt_cs_decoder_get_fatal(dec))
       return;
 
-   const HRESULT hr = npt_heap12_create_from_shmem(ctx, dec, &cmd);
+   const HRESULT hr = npt_heap12_create_from_shmem(ctx, &cmd);
 
    if (header->cmd_flags & NPT_CMD_FLAG_REPLY) {
       struct npt_cmd_create_heap_from_shmem_reply reply;

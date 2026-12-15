@@ -130,6 +130,7 @@ if with_neptune
    neptune_tests = [
       ['test_neptune_init', 'test_neptune_init.c'],
       ['test_neptune_async_create', 'test_neptune_async_create.c'],
+      ['test_neptune_object', 'test_neptune_object.c'],
       ['test_neptune_ring_qos', 'test_neptune_ring_qos.c'],
       ['test_neptune_resource', 'test_neptune_resource.c'],
       ['test_neptune_serial', 'test_neptune_serial.c'],

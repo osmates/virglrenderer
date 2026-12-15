@@ -435,25 +435,70 @@ npt_lookup_cache_slot(uint64_t id)
                      (64u - NPT_CS_LOOKUP_CACHE_BITS));
 }
 
-/* Caller holds object_mutex.  Raises an entry's type to `type` when
- * that is more derived (COM objects share one pointer across the tiers
- * of an interface, so a QI or getter can confirm a higher one). */
+/* A pointer of type `actual` has every slot of `expected`. */
+static bool
+npt_object_type_satisfies(npt_object_type actual, npt_object_type expected)
+{
+   return actual == expected || expected == NPT_OBJECT_TYPE_IUNKNOWN ||
+          npt_object_type_has_ancestor(actual, expected);
+}
+
+static bool
+npt_object_type_may_rise(npt_object_type from, npt_object_type to)
+{
+   return from == NPT_OBJECT_TYPE_IUNKNOWN ||
+          npt_object_type_has_ancestor(to, from);
+}
+
+static void
+npt_object_raise_type_locked(struct npt_context *ctx, struct npt_object *e,
+                             npt_object_type type)
+{
+   e->type = type;
+   atomic_fetch_add_explicit(&ctx->object_gen[npt_lookup_cache_slot(e->id)],
+                             1, memory_order_release);
+}
+
+/* Caller holds object_mutex, under which the entry's ref keeps host_ptr
+ * alive.  A registered base type says nothing about the derived slots, so
+ * the object is asked once: it serves `type` only at this same pointer,
+ * and the entry then keeps that type. */
+static bool
+npt_object_serves_locked(struct npt_context *ctx, struct npt_object *e,
+                         npt_object_type type)
+{
+   if (!e->host_ptr)
+      return false;
+   if (npt_object_type_satisfies(e->type, type))
+      return true;
+   const GUID *iid = npt_iid_from_object_type(type);
+   if (!iid || !npt_object_type_may_rise(e->type, type))
+      return false;
+
+   void *out = NULL;
+   if (NPT_FAILED(npt_com_query_interface(e->host_ptr, iid, &out)) || !out)
+      return false;
+   const bool same = out == e->host_ptr;
+   npt_com_release(out);
+   if (same)
+      npt_object_raise_type_locked(ctx, e, type);
+   return same;
+}
+
+/* Caller holds object_mutex.  `obj` came from the host library as a
+ * `type`, which holds for the entry only when it is the entry's pointer. */
 static void
 npt_object_upgrade_type_locked(struct npt_context *ctx, struct npt_object *e,
-                               npt_object_type type)
+                               const void *obj, npt_object_type type)
 {
-   if (e->type == type)
+   if (npt_object_type_satisfies(e->type, type))
       return;
-   if (e->type == NPT_OBJECT_TYPE_IUNKNOWN ||
-       npt_object_type_has_ancestor(type, e->type)) {
-      e->type = type;
-      atomic_fetch_add_explicit(&ctx->object_gen[npt_lookup_cache_slot(e->id)],
-                                1, memory_order_release);
-   } else if (type != NPT_OBJECT_TYPE_IUNKNOWN &&
-              !npt_object_type_has_ancestor(e->type, type)) {
-      npt_log("object table: id 0x%016" PRIx64
-              " re-registered with unrelated type %u (was %u)",
-              e->id, (unsigned)type, (unsigned)e->type);
+   if (obj == e->host_ptr && npt_object_type_may_rise(e->type, type)) {
+      npt_object_raise_type_locked(ctx, e, type);
+   } else if (!npt_object_serves_locked(ctx, e, type)) {
+      npt_log("object table: id 0x%016" PRIx64 " keeps type %u, "
+              "re-registered as %u", e->id, (unsigned)e->type,
+              (unsigned)type);
    }
 }
 
@@ -493,7 +538,7 @@ npt_context_register_object(struct npt_context *ctx,
    mtx_lock(&ctx->object_mutex);
    struct hash_entry *entry = _mesa_hash_table_search(ctx->object_table, &id);
    if (entry)
-      npt_object_upgrade_type_locked(ctx, entry->data, type);
+      npt_object_upgrade_type_locked(ctx, entry->data, obj, type);
    else
       npt_object_insert_locked(ctx, id, obj, identity, type);
    mtx_unlock(&ctx->object_mutex);
@@ -564,14 +609,15 @@ npt_context_register_canonical_as(struct npt_context *ctx,
    if (e) {
       /* The guest reused an id it still holds: another registration of
        * it. */
-      npt_object_upgrade_type_locked(ctx, e, type);
+      npt_object_upgrade_type_locked(ctx, e, obj, type);
       e->regs++;
    } else {
       struct npt_identity *ident = npt_identity_find_locked(ctx, identity);
       e = ident ? npt_identity_pick_locked(ctx, ident, type) : NULL;
+      if (e && e->host_ptr != obj && !npt_object_serves_locked(ctx, e, type))
+         e = NULL;
       if (e) {
-         if (npt_object_type_same_family(e->type, type))
-            npt_object_upgrade_type_locked(ctx, e, type);
+         npt_object_upgrade_type_locked(ctx, e, obj, type);
          e->regs++;
       } else {
          e = npt_object_insert_locked(ctx, id, obj, identity, type);
@@ -873,26 +919,6 @@ npt_context_unregister_object(struct npt_context *ctx, uint64_t id)
    mtx_unlock(&ctx->object_mutex);
 }
 
-/* Accept on exact match, downcast (registered is a descendant of
- * expected), upcast (expected is a descendant of registered), or
- * IUnknown either way.  Upcast is defensive: Create paths can return
- * a base-interface pointer whose host implementation is most-derived
- * in the chain.  D3D/DXGI single-inheritance ABI places the derived
- * vtable at the same physical pointer as the base, so dispatch is
- * still well defined; unrelated chains still fail. */
-static bool
-npt_object_type_is_compatible(npt_object_type actual,
-                              npt_object_type expected)
-{
-   if (actual == expected)
-      return true;
-   if (expected == NPT_OBJECT_TYPE_IUNKNOWN ||
-       actual == NPT_OBJECT_TYPE_IUNKNOWN)
-      return true;
-   return npt_object_type_has_ancestor(actual, expected) ||
-          npt_object_type_has_ancestor(expected, actual);
-}
-
 /* Callers pick an API family with this for an id that is legitimately
  * either one, so a mismatch is an expected answer rather than a violation
  * to diagnose. */
@@ -909,12 +935,10 @@ npt_context_object_is(struct npt_context *ctx, uint64_t id,
    if (!obj && npt_ring_current())
       obj = npt_context_await_object_locked(ctx, id);
    obj = npt_context_settle_locked(ctx, obj);
-   const npt_object_type actual = obj ? obj->type : (npt_object_type)0;
-   const bool present = obj && obj->host_ptr;
+   const bool serves = obj && npt_object_serves_locked(ctx, obj, want);
    mtx_unlock(&ctx->object_mutex);
-   return present && npt_object_type_is_compatible(actual, want);
+   return serves;
 }
-
 
 /* On a non-permissive failure of a nonzero id, sets *miss and leaves
  * the error policy to the caller: npt_context_lookup_object goes
@@ -945,8 +969,8 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
                                  memory_order_acquire);
       ce = &dec->lookup_cache[slot];
       if (likely(ce->id == id && ce->gen == gen &&
-                 npt_object_type_is_compatible((npt_object_type)ce->type,
-                                               expected) &&
+                 npt_object_type_satisfies((npt_object_type)ce->type,
+                                           expected) &&
                  (!lock || ce->lock))) {
          if (npt_profile_enabled())
             npt_profile_record_lookup(0, false, 0);
@@ -977,6 +1001,7 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
    const bool failed_create = obj && !obj->host_ptr;
    if (failed_create)
       obj = NULL;
+   const bool serves = obj && npt_object_serves_locked(ctx, obj, expected);
    const npt_object_type actual = obj ? obj->type : (npt_object_type)0;
    void *host_ptr = obj ? obj->host_ptr : NULL;
    struct npt_object_lock *obj_lock = NULL;
@@ -1001,13 +1026,10 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
    }
    if (npt_profile_enabled()) {
       /* cmd_type=0: per-method attribution happens at the ring loop. */
-      npt_profile_record_lookup(npt_profile_now_ns() - prof_t0,
-                                !obj || !npt_object_type_is_compatible(
-                                          actual, expected),
-                                0);
+      npt_profile_record_lookup(npt_profile_now_ns() - prof_t0, !serves, 0);
    }
 
-   if (likely(obj && npt_object_type_is_compatible(actual, expected)))
+   if (likely(serves))
       return host_ptr;
 
    if (lock) {
@@ -1184,7 +1206,7 @@ npt_cs_handle_lookup(struct npt_dispatch_context *dispatch,
    struct npt_cs_decoder *dec = dispatch->decoder;
    if (dec && dec->self_id == id) {
       if (dec->self_ptr &&
-          npt_object_type_is_compatible((npt_object_type)dec->self_type,
+          npt_object_type_satisfies((npt_object_type)dec->self_type,
                                         type))
          return dec->self_ptr;
       npt_cs_decoder_note_handle_miss(dec);
