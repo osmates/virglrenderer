@@ -5,7 +5,9 @@
 
 #include "proxy_memory.h"
 
+#include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -82,6 +84,19 @@ proxy_memory_allocate(struct proxy_memory *mem, uint64_t size)
    return fd;
 }
 
+/* Waits in poll, as macOS can lose the wakeup of a shutdown for a thread that is
+ * about to sleep in recvmsg. */
+static bool
+proxy_memory_wait(struct proxy_memory *mem, short events)
+{
+   struct pollfd poll_fd = { .fd = mem->fd, .events = events };
+   int ret;
+   do {
+      ret = poll(&poll_fd, 1, -1);
+   } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
+   return ret > 0;
+}
+
 static bool
 proxy_memory_reply(struct proxy_memory *mem, int fd)
 {
@@ -106,8 +121,10 @@ proxy_memory_reply(struct proxy_memory *mem, int fd)
 
    ssize_t s;
    do {
+      if (!proxy_memory_wait(mem, POLLOUT))
+         return false;
       s = sendmsg(mem->fd, &msg, MSG_NOSIGNAL);
-   } while (s < 0 && errno == EINTR);
+   } while (s < 0 && (errno == EINTR || errno == EAGAIN));
    return s == sizeof(reply);
 }
 
@@ -117,9 +134,12 @@ proxy_memory_receive(struct proxy_memory *mem, struct render_memory_request *req
    char *cur = (char *)req;
    size_t left = sizeof(*req);
    while (left) {
+      if (!proxy_memory_wait(mem, POLLIN))
+         return false;
+
       int fd_count = 0;
       const ssize_t s = proxy_socket_recv(mem->fd, cur, left, 0, NULL, 0, &fd_count);
-      if (s < 0 && errno == EINTR)
+      if (s < 0 && (errno == EINTR || errno == EAGAIN))
          continue;
       if (s <= 0 || fd_count)
          return false;
@@ -199,6 +219,7 @@ proxy_memory_init(struct proxy_memory *mem, int *out_context_fd)
    }
    for (int i = 0; i < 2; i++)
       fcntl(fds[i], F_SETFD, FD_CLOEXEC);
+   fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
 
    mem->fd = fds[0];
    mem->context_fd = fds[1];

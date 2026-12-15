@@ -513,6 +513,21 @@ shm_reply(void)
 }
 
 static int
+test_memory_channels_end_at_once(void)
+{
+   for (int i = 0; i < 10000; i++) {
+      struct proxy_memory memory;
+      int context_fd;
+      EXPECT(proxy_memory_init(&memory, &context_fd));
+      /* up to the moment its thread begins to wait */
+      for (volatile int left = i % 64 * 1000; left; left--)
+         ;
+      proxy_memory_fini(&memory);
+   }
+   return 1;
+}
+
+static int
 test_blob_of_the_workers_memory(void)
 {
    struct peer peer;
@@ -920,6 +935,7 @@ main(void)
    RUN_TEST(test_counted_memory_leaves_less);
    RUN_TEST(test_bad_memory_requests_end_the_channel);
    RUN_TEST(test_unread_memory_holds_up_no_one);
+   RUN_TEST(test_memory_channels_end_at_once);
    RUN_TEST(test_blob_of_the_workers_memory);
    RUN_TEST(test_wrong_blobs_are_refused);
    RUN_TEST(test_misframed_replies_end_the_context);

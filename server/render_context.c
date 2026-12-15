@@ -6,6 +6,7 @@
 #include "render_context.h"
 
 #include <errno.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -50,6 +51,13 @@ render_context_fence_read_full(int fd, void *data, size_t size)
 {
    uint8_t *cur = data;
    while (size) {
+      /* macOS can lose the wakeup of a shutdown for a thread about to sleep in read */
+      if (poll(&(struct pollfd){ .fd = fd, .events = POLLIN }, 1, -1) < 0) {
+         if (errno == EINTR || errno == EAGAIN)
+            continue;
+         return false;
+      }
+
       const ssize_t r = read(fd, cur, size);
       if (r < 0) {
          if (errno == EINTR || errno == EAGAIN)
