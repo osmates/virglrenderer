@@ -1,0 +1,564 @@
+/*
+ * Copyright 2026 Ngo Quoc Dat
+ * SPDX-License-Identifier: MIT
+ *
+ * RESOURCE_UPDATE, MAP and UNMAP against fake D3D objects: the payload
+ * must cover what the backend reads, a copy stays inside what the
+ * backend mapped, and a mapping outlives a release of its resource.
+ */
+
+#include "config.h"
+
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "virgl_context.h"
+#include "neptune/npt_context.h"
+#include "neptune/npt_resource.h"
+
+static int tests_run = 0;
+static int tests_failed = 0;
+
+#define RUN_TEST(fn)                                     \
+   do {                                                  \
+      tests_run++;                                       \
+      printf("  %-50s ", #fn);                           \
+      fflush(stdout);                                    \
+      if (fn()) {                                        \
+         printf("PASS\n");                               \
+      } else {                                           \
+         printf("FAIL\n");                               \
+         tests_failed++;                                 \
+      }                                                  \
+   } while (0)
+
+#define EXPECT(cond)                                     \
+   do {                                                  \
+      if (!(cond)) {                                     \
+         fprintf(stderr, "    EXPECT failed: %s:%d: %s\n", \
+                 __FILE__, __LINE__, #cond);             \
+         return 0;                                       \
+      }                                                  \
+   } while (0)
+
+#define SHM_ID 7
+#define SHM_SIZE 65536
+#define CANARY 0xAA
+
+/* One fake for every role: a D3D12 resource, a D3D11 buffer or texture,
+ * or a D3D11 context; the vtable picks which. */
+struct fake {
+   void *const *vtbl;
+   atomic_int refs;
+   bool destroyed;
+   D3D12_RESOURCE_DESC desc12;
+   D3D11_RESOURCE_DIMENSION dim11;
+   D3D11_BUFFER_DESC buffer11;
+   D3D11_TEXTURE2D_DESC tex11;
+   uint8_t *mem;
+   UINT row_pitch, depth_pitch;
+   int writes;
+   int unmaps;
+};
+
+static HRESULT NPT_STDMETHODCALLTYPE
+fake_qi(void *self, const GUID *riid, void **out)
+{
+   (void)riid;
+   atomic_fetch_add(&((struct fake *)self)->refs, 1);
+   *out = self;
+   return 0;
+}
+
+static uint32_t NPT_STDMETHODCALLTYPE
+fake_add_ref(void *self)
+{
+   return atomic_fetch_add(&((struct fake *)self)->refs, 1) + 1;
+}
+
+static uint32_t NPT_STDMETHODCALLTYPE
+fake_release(void *self)
+{
+   struct fake *f = self;
+   const int left = atomic_fetch_sub(&f->refs, 1) - 1;
+   if (!left)
+      f->destroyed = true;
+   return left;
+}
+
+static HRESULT NPT_STDMETHODCALLTYPE
+res12_map(void *self, UINT sub, const D3D12_RANGE *range, void **data)
+{
+   (void)sub;
+   (void)range;
+   if (data)
+      *data = ((struct fake *)self)->mem;
+   return 0;
+}
+
+static void NPT_STDMETHODCALLTYPE
+res12_unmap(void *self, UINT sub, const D3D12_RANGE *range)
+{
+   (void)sub;
+   (void)range;
+   ((struct fake *)self)->unmaps++;
+}
+
+static D3D12_RESOURCE_DESC *NPT_STDMETHODCALLTYPE
+res12_get_desc(void *self, D3D12_RESOURCE_DESC *out)
+{
+   *out = ((struct fake *)self)->desc12;
+   return out;
+}
+
+static HRESULT NPT_STDMETHODCALLTYPE
+res12_write(void *self, UINT sub, const D3D12_BOX *box, const void *src,
+            UINT row_pitch, UINT depth_pitch)
+{
+   (void)sub;
+   (void)box;
+   (void)src;
+   (void)row_pitch;
+   (void)depth_pitch;
+   ((struct fake *)self)->writes++;
+   return 0;
+}
+
+static void NPT_STDMETHODCALLTYPE
+res11_get_type(void *self, D3D11_RESOURCE_DIMENSION *out)
+{
+   *out = ((struct fake *)self)->dim11;
+}
+
+static void NPT_STDMETHODCALLTYPE
+buffer11_get_desc(void *self, D3D11_BUFFER_DESC *out)
+{
+   *out = ((struct fake *)self)->buffer11;
+}
+
+static void NPT_STDMETHODCALLTYPE
+tex11_get_desc(void *self, D3D11_TEXTURE2D_DESC *out)
+{
+   *out = ((struct fake *)self)->tex11;
+}
+
+static HRESULT NPT_STDMETHODCALLTYPE
+ctx11_map(void *self, void *res, UINT sub, D3D11_MAP type, UINT flags,
+          D3D11_MAPPED_SUBRESOURCE *out)
+{
+   (void)self;
+   (void)sub;
+   (void)type;
+   (void)flags;
+   struct fake *r = res;
+   out->pData = r->mem;
+   out->RowPitch = r->row_pitch;
+   out->DepthPitch = r->depth_pitch;
+   return 0;
+}
+
+static void NPT_STDMETHODCALLTYPE
+ctx11_unmap(void *self, void *res, UINT sub)
+{
+   (void)self;
+   (void)sub;
+   ((struct fake *)res)->unmaps++;
+}
+
+static void NPT_STDMETHODCALLTYPE
+ctx11_update(void *self, void *res, UINT sub, const D3D11_BOX *box,
+             const void *src, UINT row_pitch, UINT depth_pitch)
+{
+   (void)self;
+   (void)sub;
+   (void)box;
+   (void)src;
+   (void)row_pitch;
+   (void)depth_pitch;
+   ((struct fake *)res)->writes++;
+}
+
+static void NPT_STDMETHODCALLTYPE
+ctx11_flush(void *self)
+{
+   (void)self;
+}
+
+static void *const res12_vtbl[] = {
+   [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
+   [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D12Resource_Map] = (void *)res12_map,
+   [NPT_VTBL_ID3D12Resource_Unmap] = (void *)res12_unmap,
+   [NPT_VTBL_ID3D12Resource_GetDesc] = (void *)res12_get_desc,
+   [NPT_VTBL_ID3D12Resource_WriteToSubresource] = (void *)res12_write,
+};
+
+static void *const buffer11_vtbl[] = {
+   [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
+   [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D11Resource_GetType] = (void *)res11_get_type,
+   [NPT_VTBL_ID3D11Buffer_GetDesc] = (void *)buffer11_get_desc,
+};
+
+static void *const tex11_vtbl[] = {
+   [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
+   [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D11Resource_GetType] = (void *)res11_get_type,
+   [NPT_VTBL_ID3D11Texture2D_GetDesc] = (void *)tex11_get_desc,
+};
+
+static void *const ctx11_vtbl[] = {
+   [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
+   [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D11DeviceContext_Map] = (void *)ctx11_map,
+   [NPT_VTBL_ID3D11DeviceContext_Unmap] = (void *)ctx11_unmap,
+   [NPT_VTBL_ID3D11DeviceContext_UpdateSubresource] = (void *)ctx11_update,
+   [NPT_VTBL_ID3D11DeviceContext_Flush] = (void *)ctx11_flush,
+};
+
+/* A fake owned by the object table, as a Create leaves it, with `mem`
+ * bytes of canary behind its mapping. */
+static struct fake *
+fake_new(void *const *vtbl, size_t mem)
+{
+   struct fake *f = calloc(1, sizeof(*f));
+   f->vtbl = vtbl;
+   atomic_init(&f->refs, 1);
+   if (mem) {
+      f->mem = malloc(mem);
+      memset(f->mem, CANARY, mem);
+   }
+   return f;
+}
+
+static void
+fake_free(struct fake *f)
+{
+   free(f->mem);
+   free(f);
+}
+
+static struct fake *
+buffer12(uint64_t width, size_t mem)
+{
+   struct fake *f = fake_new(res12_vtbl, mem);
+   f->desc12.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+   f->desc12.Width = width;
+   f->desc12.Height = 1;
+   f->desc12.DepthOrArraySize = 1;
+   f->desc12.MipLevels = 1;
+   return f;
+}
+
+static struct fake *
+texture12(uint32_t w, uint32_t h, uint32_t format)
+{
+   struct fake *f = fake_new(res12_vtbl, 0);
+   f->desc12.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+   f->desc12.Width = w;
+   f->desc12.Height = h;
+   f->desc12.DepthOrArraySize = 1;
+   f->desc12.MipLevels = 1;
+   f->desc12.Format = format;
+   return f;
+}
+
+static struct fake *
+texture11(uint32_t w, uint32_t h, uint32_t format, size_t mem)
+{
+   struct fake *f = fake_new(tex11_vtbl, mem);
+   f->dim11 = D3D11_RESOURCE_DIMENSION_TEXTURE2D;
+   f->tex11.Width = w;
+   f->tex11.Height = h;
+   f->tex11.MipLevels = 1;
+   f->tex11.ArraySize = 1;
+   f->tex11.Format = format;
+   return f;
+}
+
+static void
+retire_fence(uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id)
+{
+   (void)ctx_id;
+   (void)ring_idx;
+   (void)fence_id;
+}
+
+static struct npt_context *
+make_context(void)
+{
+   struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+   struct virgl_context_blob blob;
+   if (ctx && !npt_context_create_resource(ctx, SHM_ID, 0, SHM_SIZE, 0, &blob)) {
+      npt_context_destroy(ctx);
+      return NULL;
+   }
+   return ctx;
+}
+
+static uint8_t *
+shm(struct npt_context *ctx)
+{
+   return npt_context_get_resource(ctx, SHM_ID)->u.data;
+}
+
+static bool
+untouched(const uint8_t *p, size_t from, size_t to)
+{
+   for (size_t i = from; i < to; i++)
+      if (p[i] != CANARY)
+         return false;
+   return true;
+}
+
+static uint8_t payload[SHM_SIZE];
+
+static void
+update(struct npt_context *ctx, uint64_t context_id, uint64_t id,
+       uint32_t row_pitch, uint32_t byte_size, const D3D11_BOX *box)
+{
+   npt_resource_update(ctx, context_id, id, 0, row_pitch, 0, byte_size,
+                       box != NULL, box ? box->left : 0, box ? box->top : 0,
+                       box ? box->front : 0, box ? box->right : 0,
+                       box ? box->bottom : 0, box ? box->back : 0, payload);
+}
+
+static HRESULT
+map(struct npt_context *ctx, uint64_t context_id, uint64_t id,
+    uint32_t access, uint64_t byte_size, uint32_t mip_rows,
+    uint32_t *mapped_size)
+{
+   uint32_t row_pitch, depth_pitch, cookie;
+   return npt_resource_map(ctx, context_id, id, 0, access, 0, SHM_ID,
+                           NPT_MAP_RANGE_NULL, NPT_MAP_RANGE_NULL, byte_size,
+                           mip_rows, mip_rows ? 1 : 0, 0, &row_pitch,
+                           &depth_pitch, mapped_size, &cookie);
+}
+
+static HRESULT
+unmap(struct npt_context *ctx, uint64_t context_id, uint64_t id,
+      uint64_t byte_size)
+{
+   return npt_resource_unmap(ctx, context_id, id, 0, SHM_ID, 0, byte_size,
+                             0, NPT_MAP_RANGE_NULL, NPT_MAP_RANGE_NULL);
+}
+
+static int
+test_update_d3d12_payload_covers_rows(void)
+{
+   struct npt_context *ctx = make_context();
+   EXPECT(ctx);
+   struct fake *tex = texture12(64, 64, 28);
+   npt_context_register_object(ctx, 10, tex, NPT_OBJECT_TYPE_ID3D12RESOURCE);
+
+   update(ctx, 0, 10, 256, 16, NULL);
+   EXPECT(tex->writes == 0);
+   update(ctx, 0, 10, 256, 64 * 256 - 1, NULL);
+   EXPECT(tex->writes == 0);
+   update(ctx, 0, 10, 256, 64 * 256, NULL);
+   EXPECT(tex->writes == 1);
+
+   npt_context_destroy(ctx);
+   fake_free(tex);
+   return 1;
+}
+
+static int
+test_update_inverted_box(void)
+{
+   struct npt_context *ctx = make_context();
+   EXPECT(ctx);
+   struct fake *tex = texture12(64, 64, 28);
+   npt_context_register_object(ctx, 10, tex, NPT_OBJECT_TYPE_ID3D12RESOURCE);
+
+   const D3D11_BOX inverted = { 10, 0, 0, 5, 1, 1 };
+   update(ctx, 0, 10, 256, SHM_SIZE, &inverted);
+   EXPECT(tex->writes == 0);
+
+   npt_context_destroy(ctx);
+   fake_free(tex);
+   return 1;
+}
+
+static int
+test_update_d3d11_payload_covers_box(void)
+{
+   struct npt_context *ctx = make_context();
+   EXPECT(ctx);
+   struct fake *dc = fake_new(ctx11_vtbl, 0);
+   struct fake *tex = texture11(64, 64, 28, 0);
+   npt_context_register_object(ctx, 20, dc, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+   npt_context_register_object(ctx, 21, tex, NPT_OBJECT_TYPE_ID3D11TEXTURE2D);
+
+   const D3D11_BOX box = { 0, 0, 0, 64, 32, 1 };
+   update(ctx, 20, 21, 256, 4096, &box);
+   EXPECT(tex->writes == 0);
+   /* The last row needs only its own bytes, not a full pitch. */
+   update(ctx, 20, 21, 512, 31 * 512 + 256, &box);
+   EXPECT(tex->writes == 1);
+
+   npt_context_destroy(ctx);
+   fake_free(tex);
+   fake_free(dc);
+   return 1;
+}
+
+static int
+test_update_d3d11_bc_mip_box(void)
+{
+   struct npt_context *ctx = make_context();
+   EXPECT(ctx);
+   struct fake *dc = fake_new(ctx11_vtbl, 0);
+   struct fake *tex = texture11(2, 2, 71, 0);
+   npt_context_register_object(ctx, 20, dc, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+   npt_context_register_object(ctx, 21, tex, NPT_OBJECT_TYPE_ID3D11TEXTURE2D);
+
+   /* A 2x2 BC1 mip takes a block-aligned box and one 8-byte block. */
+   const D3D11_BOX box = { 0, 0, 0, 4, 4, 1 };
+   update(ctx, 20, 21, 8, 8, &box);
+   EXPECT(tex->writes == 1);
+
+   npt_context_destroy(ctx);
+   fake_free(tex);
+   fake_free(dc);
+   return 1;
+}
+
+static int
+test_update_d3d11_buffer_box(void)
+{
+   struct npt_context *ctx = make_context();
+   EXPECT(ctx);
+   struct fake *dc = fake_new(ctx11_vtbl, 0);
+   struct fake *buf = fake_new(buffer11_vtbl, 0);
+   buf->dim11 = D3D11_RESOURCE_DIMENSION_BUFFER;
+   buf->buffer11.ByteWidth = 1024;
+   npt_context_register_object(ctx, 20, dc, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+   npt_context_register_object(ctx, 22, buf, NPT_OBJECT_TYPE_ID3D11BUFFER);
+
+   const D3D11_BOX box = { 16, 0, 0, 528, 1, 1 };
+   update(ctx, 20, 22, 0, 64, &box);
+   EXPECT(buf->writes == 0);
+   update(ctx, 20, 22, 0, 512, &box);
+   EXPECT(buf->writes == 1);
+
+   npt_context_destroy(ctx);
+   fake_free(buf);
+   fake_free(dc);
+   return 1;
+}
+
+static int
+test_map_d3d12_buffer_bounded_by_width(void)
+{
+   struct npt_context *ctx = make_context();
+   EXPECT(ctx);
+   struct fake *buf = buffer12(4096, SHM_SIZE);
+   npt_context_register_object(ctx, 30, buf, NPT_OBJECT_TYPE_ID3D12RESOURCE);
+
+   uint32_t mapped_size = 0;
+   EXPECT(map(ctx, 0, 30, NPT_MAP_ACCESS_WRITE, SHM_SIZE, 0,
+              &mapped_size) == NPT_S_OK);
+   EXPECT(mapped_size == 4096);
+   memset(shm(ctx), 0x55, SHM_SIZE);
+   EXPECT(unmap(ctx, 0, 30, SHM_SIZE) == NPT_S_OK);
+   EXPECT(buf->mem[4095] == 0x55);
+   EXPECT(untouched(buf->mem, 4096, SHM_SIZE));
+
+   npt_context_destroy(ctx);
+   fake_free(buf);
+   return 1;
+}
+
+static int
+test_map_d3d12_texture_refused(void)
+{
+   struct npt_context *ctx = make_context();
+   EXPECT(ctx);
+   struct fake *tex = texture12(64, 64, 28);
+   tex->mem = malloc(16);
+   npt_context_register_object(ctx, 31, tex, NPT_OBJECT_TYPE_ID3D12RESOURCE);
+
+   uint32_t mapped_size = 0;
+   EXPECT(map(ctx, 0, 31, NPT_MAP_ACCESS_WRITE, SHM_SIZE, 0,
+              &mapped_size) == NPT_E_INVALIDARG);
+
+   npt_context_destroy(ctx);
+   fake_free(tex);
+   return 1;
+}
+
+static int
+test_map_d3d11_texture_bounded_by_pitches(void)
+{
+   struct npt_context *ctx = make_context();
+   EXPECT(ctx);
+   struct fake *dc = fake_new(ctx11_vtbl, 0);
+   struct fake *tex = texture11(16, 16, 28, SHM_SIZE);
+   tex->row_pitch = 64;
+   tex->depth_pitch = 1024;
+   npt_context_register_object(ctx, 20, dc, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+   npt_context_register_object(ctx, 23, tex, NPT_OBJECT_TYPE_ID3D11TEXTURE2D);
+
+   uint32_t mapped_size = 0;
+   EXPECT(map(ctx, 20, 23, NPT_MAP_ACCESS_WRITE, SHM_SIZE, 1000,
+              &mapped_size) == NPT_S_OK);
+   EXPECT(mapped_size == 1024);
+   memset(shm(ctx), 0x55, SHM_SIZE);
+   EXPECT(unmap(ctx, 20, 23, SHM_SIZE) == NPT_S_OK);
+   EXPECT(untouched(tex->mem, 1024, SHM_SIZE));
+
+   npt_context_destroy(ctx);
+   fake_free(tex);
+   fake_free(dc);
+   return 1;
+}
+
+static int
+test_map_outlives_release(void)
+{
+   struct npt_context *ctx = make_context();
+   EXPECT(ctx);
+   struct fake *a = buffer12(4096, 8192);
+   struct fake *b = buffer12(4096, 8192);
+   npt_context_register_object(ctx, 32, a, NPT_OBJECT_TYPE_ID3D12RESOURCE);
+
+   uint32_t mapped_size = 0;
+   EXPECT(map(ctx, 0, 32, NPT_MAP_ACCESS_WRITE, 4096, 0,
+              &mapped_size) == NPT_S_OK);
+   npt_context_release_object_ordered(ctx, 32, NULL, 0);
+   EXPECT(!a->destroyed);
+
+   /* The id now names another buffer: its UNMAP must not land in the
+    * first one's mapping. */
+   npt_context_register_object(ctx, 32, b, NPT_OBJECT_TYPE_ID3D12RESOURCE);
+   memset(shm(ctx), 0x55, SHM_SIZE);
+   EXPECT(unmap(ctx, 0, 32, 4096) != NPT_S_OK);
+   EXPECT(a->destroyed);
+   EXPECT(untouched(a->mem, 0, 8192));
+   EXPECT(untouched(b->mem, 0, 8192));
+
+   npt_context_destroy(ctx);
+   fake_free(a);
+   fake_free(b);
+   return 1;
+}
+
+int
+main(void)
+{
+   printf("neptune resource tests:\n");
+   RUN_TEST(test_update_d3d12_payload_covers_rows);
+   RUN_TEST(test_update_inverted_box);
+   RUN_TEST(test_update_d3d11_payload_covers_box);
+   RUN_TEST(test_update_d3d11_bc_mip_box);
+   RUN_TEST(test_update_d3d11_buffer_box);
+   RUN_TEST(test_map_d3d12_buffer_bounded_by_width);
+   RUN_TEST(test_map_d3d12_texture_refused);
+   RUN_TEST(test_map_d3d11_texture_bounded_by_pitches);
+   RUN_TEST(test_map_outlives_release);
+   printf("%d/%d passed\n", tests_run - tests_failed, tests_run);
+   return tests_failed ? 1 : 0;
+}
