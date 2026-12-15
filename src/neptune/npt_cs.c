@@ -67,7 +67,7 @@ npt_cs_encoder_seek_stream_locked(struct npt_cs_encoder *enc, size_t pos)
 }
 
 int
-npt_cs_decoder_init(struct npt_cs_decoder *dec, bool *fatal_error)
+npt_cs_decoder_init(struct npt_cs_decoder *dec, atomic_bool *fatal_error)
 {
    memset(dec, 0, sizeof(*dec));
    dec->fatal_error = fatal_error;

@@ -598,7 +598,7 @@ call_resource_update(struct stream *s, uint64_t context, uint64_t texture)
  * sets them up. */
 struct ring {
    struct npt_context *ctx;
-   bool fatal;
+   atomic_bool fatal;
    struct npt_cs_decoder dec;
    struct npt_cs_encoder enc;
    struct npt_dispatch_context dispatch;

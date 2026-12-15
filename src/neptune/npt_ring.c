@@ -254,7 +254,7 @@ npt_ring_now(void)
 static bool
 npt_ring_feedback_pending(const struct npt_context *ctx)
 {
-   return atomic_load_explicit((_Atomic uint32_t *)&ctx->feedback.pending_count,
+   return atomic_load_explicit(&ctx->feedback.pending_count,
                                memory_order_relaxed) != 0;
 }
 

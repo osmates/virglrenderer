@@ -283,7 +283,8 @@ struct npt_context {
     * registers as takes its lock from here.  Under object_mutex. */
    struct hash_table *early_locks;
 
-   bool cs_fatal_error;
+   /* Any ring sets it, for all of them. */
+   atomic_bool cs_fatal_error;
    struct npt_cs_encoder encoder;
    struct npt_cs_decoder decoder;
 

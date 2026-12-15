@@ -108,10 +108,11 @@ struct npt_feedback_state {
    struct hash_table *table;       /* obj_id -> npt_feedback_entry */
 
    struct list_head pending;
-   uint32_t pending_count;
+   /* Written under `mutex`, like last_poll_ns, and read without it. */
+   _Atomic uint32_t pending_count;
 
    /* Last poll wall-clock; drives the rate-limit. */
-   uint64_t last_poll_ns;
+   _Atomic uint64_t last_poll_ns;
    uint64_t total_poll_ns;
    uint64_t poll_count;
 };

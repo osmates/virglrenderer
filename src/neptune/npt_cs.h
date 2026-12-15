@@ -38,7 +38,7 @@ struct npt_dispatch_context;
 #define NPT_FAILED(hr)    ((HRESULT)(hr) < 0)
 
 struct npt_cs_encoder {
-   bool *fatal_error;
+   atomic_bool *fatal_error;
    struct npt_context *ctx;
 
    mtx_t mutex;
@@ -57,7 +57,7 @@ struct npt_cs_encoder {
 
 static inline int
 npt_cs_encoder_init(struct npt_cs_encoder *enc, struct npt_context *ctx,
-                    bool *fatal_error)
+                    atomic_bool *fatal_error)
 {
    memset(enc, 0, sizeof(*enc));
    enc->ctx = ctx;
@@ -72,7 +72,7 @@ npt_cs_encoder_fini(struct npt_cs_encoder *enc);
 static inline void
 npt_cs_encoder_set_fatal(const struct npt_cs_encoder *enc)
 {
-   *enc->fatal_error = true;
+   atomic_store_explicit(enc->fatal_error, true, memory_order_relaxed);
 }
 
 /* Takes over the caller's pin on `res`, whatever the outcome. */
@@ -209,7 +209,7 @@ struct npt_cs_lookup_entry {
 };
 
 struct npt_cs_decoder {
-   bool *fatal_error;
+   atomic_bool *fatal_error;
 
    /* A nonzero object id npt_cs_handle_lookup could not resolve.
     * Decoder-private, unlike fatal_error, which every decoder of the
@@ -253,7 +253,7 @@ struct npt_cs_decoder {
 };
 
 int
-npt_cs_decoder_init(struct npt_cs_decoder *dec, bool *fatal_error);
+npt_cs_decoder_init(struct npt_cs_decoder *dec, atomic_bool *fatal_error);
 
 void
 npt_cs_decoder_fini(struct npt_cs_decoder *dec);
@@ -264,13 +264,13 @@ npt_cs_decoder_reset(struct npt_cs_decoder *dec);
 static inline void
 npt_cs_decoder_set_fatal(const struct npt_cs_decoder *dec)
 {
-   *((struct npt_cs_decoder *)dec)->fatal_error = true;
+   atomic_store_explicit(dec->fatal_error, true, memory_order_relaxed);
 }
 
 static inline bool
 npt_cs_decoder_get_fatal(const struct npt_cs_decoder *dec)
 {
-   return *dec->fatal_error;
+   return atomic_load_explicit(dec->fatal_error, memory_order_relaxed);
 }
 
 static inline void

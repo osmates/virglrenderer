@@ -273,12 +273,12 @@ npt_feedback_poll_interval(struct npt_context *ctx, uint64_t min_interval_ns)
    if (!st->table)
       return;
 
-   if (atomic_load_explicit((_Atomic uint32_t *)&st->pending_count,
-                            memory_order_relaxed) == 0)
+   if (atomic_load_explicit(&st->pending_count, memory_order_relaxed) == 0)
       return;
 
    const uint64_t now = npt_profile_now_ns();
-   if (now - st->last_poll_ns < min_interval_ns)
+   if (now - atomic_load_explicit(&st->last_poll_ns, memory_order_relaxed) <
+       min_interval_ns)
       return;
 
    mtx_lock(&st->mutex);
