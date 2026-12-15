@@ -9409,10 +9409,10 @@ void vrend_renderer_resource_destroy(struct vrend_resource *res)
 #endif
 #if defined(__APPLE__) && defined(HAVE_EPOXY_EGL_H)
    /* The Metal buffer under the image unmaps the memory once Metal is done with it. */
-   if (res->shm_image_size) {
+   if (res->shm_image_size || res->shm_view)
       virgl_egl_metal_image_destroy(egl, res->egl_image);
+   if (res->shm_image_size)
       close(res->shm_image_fd);
-   }
 #endif
    free(res);
 }
@@ -14170,9 +14170,8 @@ struct pipe_resource *vrend_get_blob_pipe(struct vrend_context *ctx, uint64_t bl
 /* A shm blob whose plane Metal can take in place, as the Direct3D renderer's
  * shared textures and Venus' linear images are laid out, becomes an EGL image
  * of a Metal texture over the blob's own memory: copies, blits and sampling
- * all see what the blob's writer wrote, and nothing is copied. The texture
- * holds a mapping of its own and a duplicate of the descriptor, which a
- * resource that shares an image keeps too, see vrend_resource_shm_image_init.
+ * all see what the blob's writer wrote, and nothing is copied. The Metal
+ * buffer under the texture owns the view's mapping and unmaps it.
  */
 static bool
 vrend_resource_shm_view(struct vrend_resource *gr, int fd, uint64_t blob_size,
@@ -14184,7 +14183,6 @@ vrend_resource_shm_view(struct vrend_resource *gr, int fd, uint64_t blob_size,
    void *device, *map, *texture;
    uint32_t alignment;
    EGLImageKHR image;
-   int own_fd;
 
    device = virgl_egl_metal_device(egl);
    if (!device)
@@ -14195,36 +14193,24 @@ vrend_resource_shm_view(struct vrend_resource *gr, int fd, uint64_t blob_size,
        size > SIZE_MAX)
       return false;
 
-   own_fd = os_dupfd_cloexec(fd);
-   if (own_fd < 0)
+   map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+   if (map == MAP_FAILED)
       return false;
-
-   map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, own_fd, 0);
-   if (map == MAP_FAILED) {
-      close(own_fd);
-      return false;
-   }
 
    texture = vrend_metal_texture_over_shm(device, map, size, args->format, args->width,
                                           args->height, args->plane_offsets[0],
                                           args->plane_strides[0]);
-   if (!texture) {
-      close(own_fd);
+   if (!texture)
       return false;
-   }
 
    image = virgl_egl_image_from_metal_texture(egl, texture);
    vrend_metal_release(texture);
-   if (image == EGL_NO_IMAGE_KHR) {
-      close(own_fd);
+   if (image == EGL_NO_IMAGE_KHR)
       return false;
-   }
 
    gr->egl_image = image;
    gr->storage_bits |= VREND_STORAGE_EGL_IMAGE;
-   gr->shm_image_fd = own_fd;
-   gr->shm_image_stride = args->plane_strides[0];
-   gr->shm_image_size = size;
+   gr->shm_view = true;
    return true;
 #else
    (void)gr;

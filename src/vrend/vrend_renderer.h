@@ -134,6 +134,13 @@ struct vrend_resource {
    int shm_image_fd;
    uint32_t shm_image_stride;
    uint64_t shm_image_size;
+
+   /* A shm blob typed as a view of its memory: its EGL image is a linear
+    * Metal texture over a mapping of the blob that the Metal buffer owns. It
+    * keeps no descriptor and answers no layout of its own; the blob's are the
+    * blob's.
+    */
+   bool shm_view;
 };
 
 #define VIRGL_TEXTURE_NEED_SWIZZLE        (1 << 0)
