@@ -10,11 +10,17 @@
 
 struct vkr_render_pass {
    struct vkr_object base;
+
+   uint32_t attachment_count;
+   uint32_t subpass_count;
 };
 VKR_DEFINE_OBJECT_CAST(render_pass, VK_OBJECT_TYPE_RENDER_PASS, VkRenderPass)
 
 struct vkr_framebuffer {
    struct vkr_object base;
+
+   /* 0 for an imageless one, whose attachments come with the render pass */
+   uint32_t attachment_count;
 };
 VKR_DEFINE_OBJECT_CAST(framebuffer, VK_OBJECT_TYPE_FRAMEBUFFER, VkFramebuffer)
 

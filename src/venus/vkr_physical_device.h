@@ -40,6 +40,11 @@ struct vkr_physical_device {
    VkMemoryPropertyFlags driver_mem_type_flags[VK_MAX_MEMORY_TYPES];
    VkPhysicalDeviceIDProperties id_properties;
    VkPhysicalDeviceExternalMemoryHostPropertiesEXT host_ptr_props;
+   uint32_t max_push_descriptors;
+   uint32_t max_transform_feedback_buffers;
+   uint32_t max_transform_feedback_streams;
+   uint32_t max_sample_locations;
+   bool has_pipeline_statistics;
    bool is_dma_buf_fd_export_supported;
    bool is_opaque_fd_export_supported;
    bool use_host_ptr_import;
@@ -59,6 +64,55 @@ vkr_context_init_physical_device_dispatch(struct vkr_context *ctx);
 void
 vkr_physical_device_destroy(struct vkr_context *ctx,
                             struct vkr_physical_device *physical_dev);
+
+/* For a value that an extension adds to one of Vulkan's enums. */
+bool
+vkr_physical_device_offers_enum(const struct vkr_physical_device *physical_dev,
+                                int32_t value);
+
+static inline uint32_t
+vkr_physical_device_max_dynamic_buffers(const struct vkr_physical_device *physical_dev)
+{
+   const VkPhysicalDeviceLimits *limits = &physical_dev->properties.limits;
+   return limits->maxDescriptorSetUniformBuffersDynamic +
+          limits->maxDescriptorSetStorageBuffersDynamic;
+}
+
+static inline bool
+vkr_sample_locations_fit(const struct vkr_physical_device *physical_dev,
+                         const VkSampleLocationsInfoEXT *info)
+{
+   const uint64_t grid =
+      (uint64_t)info->sampleLocationGridSize.width * info->sampleLocationGridSize.height;
+   return info->sampleLocationsCount &&
+          info->sampleLocationsCount <= physical_dev->max_sample_locations &&
+          grid <= info->sampleLocationsCount &&
+          grid * info->sampleLocationsPerPixel == info->sampleLocationsCount;
+}
+
+static inline bool
+vkr_rendering_locations_fit(const VkPhysicalDeviceLimits *limits,
+                            const VkRenderingAttachmentLocationInfo *info)
+{
+   if (!info)
+      return true;
+   if (info->colorAttachmentCount > limits->maxColorAttachments)
+      return false;
+   for (uint32_t i = 0; info->pColorAttachmentLocations && i < info->colorAttachmentCount;
+        i++) {
+      const uint32_t location = info->pColorAttachmentLocations[i];
+      if (location >= limits->maxColorAttachments && location != VK_ATTACHMENT_UNUSED)
+         return false;
+   }
+   return true;
+}
+
+static inline bool
+vkr_rendering_input_indices_fit(const VkPhysicalDeviceLimits *limits,
+                                const VkRenderingInputAttachmentIndexInfo *info)
+{
+   return !info || info->colorAttachmentCount <= limits->maxColorAttachments;
+}
 
 /* With VKR_RENDERER_SHM_IMAGES, on a host that shares memory as shm imported
  * as host memory: the guest learns of external memory as dma-buf, which here

@@ -359,13 +359,44 @@ vkr_dispatch_vkGetDeviceQueue(struct vn_dispatch_context *dispatch,
    return;
 }
 
+/* A driver reads a value for every timeline semaphore. */
+static bool
+vkr_semaphore_values_fit(const VkSemaphore *semaphores,
+                         uint32_t count,
+                         const uint64_t *values,
+                         uint32_t value_count)
+{
+   for (uint32_t i = values ? value_count : 0; i < count; i++) {
+      const struct vkr_semaphore *semaphore = vkr_semaphore_from_handle(semaphores[i]);
+      if (!semaphore || semaphore->timeline)
+         return false;
+   }
+   return true;
+}
+
 static void
-vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkQueueSubmit(struct vn_dispatch_context *dispatch,
                            struct vn_command_vkQueueSubmit *args)
 {
    TRACE_FUNC();
    struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
    struct vn_device_proc_table *vk = &queue->device->proc_table;
+
+   for (uint32_t i = 0; i < args->submitCount; i++) {
+      const VkSubmitInfo *submit = &args->pSubmits[i];
+      const VkTimelineSemaphoreSubmitInfo *values =
+         vkr_find_struct(submit->pNext, VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO);
+      if (values &&
+          (!vkr_semaphore_values_fit(submit->pWaitSemaphores, submit->waitSemaphoreCount,
+                                     values->pWaitSemaphoreValues,
+                                     values->waitSemaphoreValueCount) ||
+           !vkr_semaphore_values_fit(
+              submit->pSignalSemaphores, submit->signalSemaphoreCount,
+              values->pSignalSemaphoreValues, values->signalSemaphoreValueCount))) {
+         vkr_context_set_fatal(dispatch->data);
+         return;
+      }
+   }
 
    vn_replace_vkQueueSubmit_args_handle(args);
 
@@ -497,7 +528,13 @@ static void
 vkr_dispatch_vkCreateSemaphore(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCreateSemaphore *args)
 {
-   vkr_semaphore_create_and_add(dispatch->data, args);
+   const VkSemaphoreTypeCreateInfo *type_info = vkr_find_struct(
+      args->pCreateInfo->pNext, VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO);
+
+   struct vkr_semaphore *semaphore = vkr_semaphore_create_and_add(dispatch->data, args);
+   if (semaphore)
+      semaphore->timeline =
+         type_info && type_info->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE;
 }
 
 static void

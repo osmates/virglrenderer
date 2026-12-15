@@ -241,6 +241,25 @@ vkr_instance_lookup_physical_device(struct vkr_instance *instance,
    return NULL;
 }
 
+bool
+vkr_physical_device_offers_enum(const struct vkr_physical_device *physical_dev,
+                                int32_t value)
+{
+   /* they start at 1000000000, with 1000 for each extension in order */
+   const int32_t first = 1000000000;
+   if (value < first)
+      return false;
+
+   const uint32_t number = (value - first) / 1000 + 1;
+   for (uint32_t i = 0; i < physical_dev->extension_count; i++) {
+      const int32_t index =
+         vn_info_extension_index(physical_dev->extensions[i].extensionName);
+      if (index >= 0 && vn_info_extension_get(index)->number == number)
+         return true;
+   }
+   return false;
+}
+
 static void
 vkr_physical_device_init_extra_properties(struct vkr_physical_device *physical_dev)
 {
@@ -265,7 +284,35 @@ vkr_physical_device_init_extra_properties(struct vkr_physical_device *physical_d
       props2.pNext = &physical_dev->host_ptr_props;
    }
 
+   VkPhysicalDevicePushDescriptorProperties push_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES,
+      .pNext = props2.pNext,
+   };
+   VkPhysicalDeviceTransformFeedbackPropertiesEXT xfb_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT,
+      .pNext = &push_props,
+   };
+   VkPhysicalDeviceSampleLocationsPropertiesEXT sample_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT,
+      .pNext = &xfb_props,
+   };
+   props2.pNext = &sample_props;
+
    vk->GetPhysicalDeviceProperties2(handle, &props2);
+
+   VkPhysicalDeviceFeatures features;
+   vk->GetPhysicalDeviceFeatures(handle, &features);
+
+   physical_dev->has_pipeline_statistics = features.pipelineStatisticsQuery;
+   physical_dev->max_push_descriptors = push_props.maxPushDescriptors;
+   physical_dev->max_transform_feedback_buffers = xfb_props.maxTransformFeedbackBuffers;
+   physical_dev->max_transform_feedback_streams = xfb_props.maxTransformFeedbackStreams;
+   physical_dev->max_sample_locations =
+      sample_props.sampleLocationSampleCounts
+         ? (1u << (util_last_bit(sample_props.sampleLocationSampleCounts) - 1)) *
+              sample_props.maxSampleLocationGridSize.width *
+              sample_props.maxSampleLocationGridSize.height
+         : 0;
 }
 
 static void

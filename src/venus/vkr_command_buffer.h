@@ -21,6 +21,9 @@ struct vkr_command_buffer {
    struct vkr_object base;
 
    struct vkr_device *device;
+
+   /* of the render pass it is in, 0 outside one */
+   uint32_t subpasses_left;
 };
 VKR_DEFINE_OBJECT_CAST(command_buffer, VK_OBJECT_TYPE_COMMAND_BUFFER, VkCommandBuffer)
 

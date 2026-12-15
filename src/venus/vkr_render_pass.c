@@ -5,13 +5,94 @@
 
 #include "vkr_render_pass.h"
 
+#include "vkr_physical_device.h"
 #include "vkr_render_pass_gen.h"
+
+static bool
+vkr_attachment_fits(uint32_t attachment, uint32_t attachment_count)
+{
+   return attachment < attachment_count || attachment == VK_ATTACHMENT_UNUSED;
+}
+
+static bool
+vkr_render_pass_info_fits(const struct vkr_device *dev,
+                          const VkRenderPassCreateInfo *info)
+{
+   const uint32_t max_colors =
+      dev->physical_device->properties.limits.maxColorAttachments;
+
+   for (uint32_t i = 0; i < info->subpassCount; i++) {
+      const VkSubpassDescription *subpass = &info->pSubpasses[i];
+      if (subpass->colorAttachmentCount > max_colors)
+         return false;
+      for (uint32_t j = 0; j < subpass->inputAttachmentCount; j++) {
+         if (!vkr_attachment_fits(subpass->pInputAttachments[j].attachment,
+                                  info->attachmentCount))
+            return false;
+      }
+   }
+
+   const VkRenderPassMultiviewCreateInfo *multiview =
+      vkr_find_struct(info->pNext, VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO);
+   if (multiview) {
+      if (multiview->subpassCount && multiview->subpassCount != info->subpassCount)
+         return false;
+      if (multiview->dependencyCount &&
+          multiview->dependencyCount != info->dependencyCount)
+         return false;
+   }
+
+   const VkRenderPassInputAttachmentAspectCreateInfo *aspects = vkr_find_struct(
+      info->pNext, VK_STRUCTURE_TYPE_RENDER_PASS_INPUT_ATTACHMENT_ASPECT_CREATE_INFO);
+   for (uint32_t i = 0; aspects && i < aspects->aspectReferenceCount; i++) {
+      const VkInputAttachmentAspectReference *ref = &aspects->pAspectReferences[i];
+      if (ref->subpass >= info->subpassCount ||
+          ref->inputAttachmentIndex >=
+             info->pSubpasses[ref->subpass].inputAttachmentCount)
+         return false;
+   }
+
+   return info->subpassCount;
+}
+
+static bool
+vkr_render_pass_info2_fits(const struct vkr_device *dev,
+                           const VkRenderPassCreateInfo2 *info)
+{
+   const uint32_t max_colors =
+      dev->physical_device->properties.limits.maxColorAttachments;
+
+   for (uint32_t i = 0; i < info->subpassCount; i++) {
+      const VkSubpassDescription2 *subpass = &info->pSubpasses[i];
+      if (subpass->colorAttachmentCount > max_colors)
+         return false;
+      for (uint32_t j = 0; j < subpass->inputAttachmentCount; j++) {
+         if (!vkr_attachment_fits(subpass->pInputAttachments[j].attachment,
+                                  info->attachmentCount))
+            return false;
+      }
+   }
+
+   return info->subpassCount;
+}
 
 static void
 vkr_dispatch_vkCreateRenderPass(struct vn_dispatch_context *dispatch,
                                 struct vn_command_vkCreateRenderPass *args)
 {
-   vkr_render_pass_create_and_add(dispatch->data, args);
+   const struct vkr_device *dev = vkr_device_from_handle(args->device);
+
+   if (!vkr_render_pass_info_fits(dev, args->pCreateInfo)) {
+      vkr_context_set_fatal(dispatch->data);
+      return;
+   }
+
+   struct vkr_render_pass *pass = vkr_render_pass_create_and_add(dispatch->data, args);
+   if (!pass)
+      return;
+
+   pass->attachment_count = args->pCreateInfo->attachmentCount;
+   pass->subpass_count = args->pCreateInfo->subpassCount;
 }
 
 static void
@@ -21,6 +102,11 @@ vkr_dispatch_vkCreateRenderPass2(struct vn_dispatch_context *dispatch,
    struct vkr_context *ctx = dispatch->data;
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vn_device_proc_table *vk = &dev->proc_table;
+
+   if (!vkr_render_pass_info2_fits(dev, args->pCreateInfo)) {
+      vkr_context_set_fatal(ctx);
+      return;
+   }
 
    struct vkr_render_pass *pass = vkr_context_alloc_object(
       ctx, sizeof(*pass), VK_OBJECT_TYPE_RENDER_PASS, args->pRenderPass);
@@ -36,6 +122,9 @@ vkr_dispatch_vkCreateRenderPass2(struct vn_dispatch_context *dispatch,
       free(pass);
       return;
    }
+
+   pass->attachment_count = args->pCreateInfo->attachmentCount;
+   pass->subpass_count = args->pCreateInfo->subpassCount;
 
    vkr_device_add_object(ctx, dev, &pass->base);
 }
@@ -75,7 +164,17 @@ static void
 vkr_dispatch_vkCreateFramebuffer(struct vn_dispatch_context *dispatch,
                                  struct vn_command_vkCreateFramebuffer *args)
 {
-   vkr_framebuffer_create_and_add(dispatch->data, args);
+   const VkFramebufferCreateInfo *info = args->pCreateInfo;
+   const bool imageless = info->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT;
+
+   if (!imageless && info->attachmentCount && !info->pAttachments) {
+      vkr_context_set_fatal(dispatch->data);
+      return;
+   }
+
+   struct vkr_framebuffer *fb = vkr_framebuffer_create_and_add(dispatch->data, args);
+   if (fb && !imageless)
+      fb->attachment_count = info->attachmentCount;
 }
 
 static void

@@ -18,6 +18,19 @@ vkr_image_fix_external_info(const struct vkr_device *dev, const VkImageCreateInf
          dev->physical_device, external_info->handleTypes);
 }
 
+/* Drivers keep an array of mip levels that fits their largest image. */
+static bool
+vkr_image_info_fits(const struct vkr_device *dev, const VkImageCreateInfo *info)
+{
+   const VkPhysicalDeviceLimits *limits = &dev->physical_device->properties.limits;
+   const uint32_t max_size =
+      MAX3(limits->maxImageDimension1D, limits->maxImageDimension2D,
+           MAX2(limits->maxImageDimension3D, limits->maxImageDimensionCube));
+   const uint32_t size =
+      MAX3(info->extent.width, info->extent.height, info->extent.depth);
+   return size <= max_size && info->mipLevels <= util_last_bit(size);
+}
+
 static void
 vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
                            struct vn_command_vkCreateImage *args)
@@ -41,8 +54,24 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
     * situation because the app does not consider the memory external.
     */
 
-   vkr_image_fix_external_info(vkr_device_from_handle(args->device), args->pCreateInfo);
-   vkr_image_create_and_add(dispatch->data, args);
+   struct vkr_device *dev = vkr_device_from_handle(args->device);
+   const VkImageCreateInfo *info = args->pCreateInfo;
+
+   if (!vkr_image_info_fits(dev, info)) {
+      vkr_context_set_fatal(dispatch->data);
+      return;
+   }
+
+   vkr_image_fix_external_info(dev, info);
+
+   struct vkr_image *img = vkr_image_create_and_add(dispatch->data, args);
+   if (!img)
+      return;
+
+   img->format = info->format;
+   img->extent = info->extent;
+   img->mip_levels = info->mipLevels;
+   img->array_layers = info->arrayLayers;
 }
 
 static void
@@ -160,11 +189,16 @@ vkr_dispatch_vkGetImageSubresourceLayout2(
 
 static void
 vkr_dispatch_vkGetDeviceImageSubresourceLayout(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkGetDeviceImageSubresourceLayout *args)
 {
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vn_device_proc_table *vk = &dev->proc_table;
+
+   if (!vkr_image_info_fits(dev, args->pInfo->pCreateInfo)) {
+      vkr_context_set_fatal(dispatch->data);
+      return;
+   }
 
    vn_replace_vkGetDeviceImageSubresourceLayout_args_handle(args);
    vk->GetDeviceImageSubresourceLayout(args->device, args->pInfo, args->pLayout);
@@ -183,11 +217,55 @@ vkr_dispatch_vkGetImageDrmFormatModifierPropertiesEXT(
                                                           args->pProperties);
 }
 
+static uint32_t
+vkr_format_get_plane_count(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM:
+   case VK_FORMAT_G8_B8_R8_3PLANE_422_UNORM:
+   case VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM:
+   case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_420_UNORM_3PACK16:
+   case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_422_UNORM_3PACK16:
+   case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_444_UNORM_3PACK16:
+   case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_420_UNORM_3PACK16:
+   case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_422_UNORM_3PACK16:
+   case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_444_UNORM_3PACK16:
+   case VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM:
+   case VK_FORMAT_G16_B16_R16_3PLANE_422_UNORM:
+   case VK_FORMAT_G16_B16_R16_3PLANE_444_UNORM:
+      return 3;
+   case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:
+   case VK_FORMAT_G8_B8R8_2PLANE_422_UNORM:
+   case VK_FORMAT_G8_B8R8_2PLANE_444_UNORM:
+   case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16:
+   case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_422_UNORM_3PACK16:
+   case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16:
+   case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16:
+   case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_422_UNORM_3PACK16:
+   case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16:
+   case VK_FORMAT_G16_B16R16_2PLANE_420_UNORM:
+   case VK_FORMAT_G16_B16R16_2PLANE_422_UNORM:
+   case VK_FORMAT_G16_B16R16_2PLANE_444_UNORM:
+      return 2;
+   default:
+      return 1;
+   }
+}
+
 static void
 vkr_dispatch_vkCreateImageView(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCreateImageView *args)
 {
-   vkr_image_view_create_and_add(dispatch->data, args);
+   const VkImageViewCreateInfo *info = args->pCreateInfo;
+   const VkImageAspectFlags planes =
+      info->subresourceRange.aspectMask &
+      (VK_IMAGE_ASPECT_PLANE_0_BIT | VK_IMAGE_ASPECT_PLANE_1_BIT |
+       VK_IMAGE_ASPECT_PLANE_2_BIT);
+
+   struct vkr_image_view *view = vkr_image_view_create_and_add(dispatch->data, args);
+   if (view)
+      view->plane_count =
+         MAX2(util_bitcount(planes), vkr_format_get_plane_count(info->format));
 }
 
 static void
@@ -201,7 +279,16 @@ static void
 vkr_dispatch_vkCreateSampler(struct vn_dispatch_context *dispatch,
                              struct vn_command_vkCreateSampler *args)
 {
-   vkr_sampler_create_and_add(dispatch->data, args);
+   const VkSamplerYcbcrConversionInfo *conversion_info = vkr_find_struct(
+      args->pCreateInfo->pNext, VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO);
+   const struct vkr_sampler_ycbcr_conversion *conversion =
+      conversion_info
+         ? vkr_sampler_ycbcr_conversion_from_handle(conversion_info->conversion)
+         : NULL;
+
+   struct vkr_sampler *sampler = vkr_sampler_create_and_add(dispatch->data, args);
+   if (sampler && conversion)
+      sampler->plane_count = conversion->plane_count;
 }
 
 static void
@@ -216,7 +303,10 @@ vkr_dispatch_vkCreateSamplerYcbcrConversion(
    struct vn_dispatch_context *dispatch,
    struct vn_command_vkCreateSamplerYcbcrConversion *args)
 {
-   vkr_sampler_ycbcr_conversion_create_and_add(dispatch->data, args);
+   struct vkr_sampler_ycbcr_conversion *conversion =
+      vkr_sampler_ycbcr_conversion_create_and_add(dispatch->data, args);
+   if (conversion)
+      conversion->plane_count = vkr_format_get_plane_count(args->pCreateInfo->format);
 }
 
 static void
@@ -229,11 +319,16 @@ vkr_dispatch_vkDestroySamplerYcbcrConversion(
 
 static void
 vkr_dispatch_vkGetDeviceImageMemoryRequirements(
-   UNUSED struct vn_dispatch_context *ctx,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkGetDeviceImageMemoryRequirements *args)
 {
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vn_device_proc_table *vk = &dev->proc_table;
+
+   if (!vkr_image_info_fits(dev, args->pInfo->pCreateInfo)) {
+      vkr_context_set_fatal(dispatch->data);
+      return;
+   }
 
    vkr_image_fix_external_info(dev, args->pInfo->pCreateInfo);
    vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
@@ -246,11 +341,16 @@ vkr_dispatch_vkGetDeviceImageMemoryRequirements(
 
 static void
 vkr_dispatch_vkGetDeviceImageSparseMemoryRequirements(
-   UNUSED struct vn_dispatch_context *ctx,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkGetDeviceImageSparseMemoryRequirements *args)
 {
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vn_device_proc_table *vk = &dev->proc_table;
+
+   if (!vkr_image_info_fits(dev, args->pInfo->pCreateInfo)) {
+      vkr_context_set_fatal(dispatch->data);
+      return;
+   }
 
    vn_replace_vkGetDeviceImageSparseMemoryRequirements_args_handle(args);
    vk->GetDeviceImageSparseMemoryRequirements(args->device, args->pInfo,
