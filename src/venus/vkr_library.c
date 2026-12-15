@@ -43,11 +43,8 @@ vkr_library_load(struct vulkan_library *lib)
       return true;
 
 #ifdef __APPLE__
-   lib->handle = dlopen("libvulkan.dylib", RTLD_NOW | RTLD_LOCAL);
-   if (lib->handle == NULL)
-      lib->handle = dlopen("libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
-   if (lib->handle == NULL)
-      lib->handle = dlopen("libMoltenVK.dylib", RTLD_NOW | RTLD_LOCAL);
+   /* dyld looks a bare name up in the working directory first. */
+   lib->handle = dlopen("@rpath/libvulkan.1.dylib", RTLD_NOW | RTLD_LOCAL);
 #else
    lib->handle = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
    if (lib->handle == NULL)

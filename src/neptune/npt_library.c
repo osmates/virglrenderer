@@ -29,6 +29,15 @@ npt_library_open(const char *env_var, const char *default_name)
    if (!path)
       path = default_name;
 
+#ifdef __APPLE__
+   /* dyld looks a bare name up in the working directory first. */
+   char in_rpath[128];
+   if (!strchr(path, '/')) {
+      snprintf(in_rpath, sizeof(in_rpath), "@rpath/%s", path);
+      path = in_rpath;
+   }
+#endif
+
    dlerror(); /* clear */
    void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
    if (!handle) {
