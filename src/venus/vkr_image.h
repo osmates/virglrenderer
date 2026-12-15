@@ -10,21 +10,33 @@
 
 struct vkr_image {
    struct vkr_object base;
+
+   VkFormat format;
+   VkExtent3D extent;
+   uint32_t mip_levels;
+   uint32_t array_layers;
 };
 VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
 
 struct vkr_image_view {
    struct vkr_object base;
+
+   uint32_t plane_count;
 };
 VKR_DEFINE_OBJECT_CAST(image_view, VK_OBJECT_TYPE_IMAGE_VIEW, VkImageView)
 
 struct vkr_sampler {
    struct vkr_object base;
+
+   /* of its conversion's format, 0 without a conversion */
+   uint32_t plane_count;
 };
 VKR_DEFINE_OBJECT_CAST(sampler, VK_OBJECT_TYPE_SAMPLER, VkSampler)
 
 struct vkr_sampler_ycbcr_conversion {
    struct vkr_object base;
+
+   uint32_t plane_count;
 };
 VKR_DEFINE_OBJECT_CAST(sampler_ycbcr_conversion,
                        VK_OBJECT_TYPE_SAMPLER_YCBCR_CONVERSION,
