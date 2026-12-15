@@ -407,6 +407,27 @@ npt_sync_map_remove(struct npt_context *ctx, struct npt_sync_map_entry *e)
       ctx->sync_maps.entries[--ctx->sync_maps.count];
 }
 
+/* The guest gave `resource_id` up: what it left mapped ends with it. */
+void
+npt_resource_forget_maps(struct npt_context *ctx, uint64_t resource_id)
+{
+   void *resource;
+   do {
+      resource = NULL;
+      mtx_lock(&ctx->sync_maps.mutex);
+      for (uint32_t i = 0; i < ctx->sync_maps.count && !resource; i++) {
+         struct npt_sync_map_entry *e = &ctx->sync_maps.entries[i];
+         if (e->resource_id == resource_id) {
+            resource = e->resource;
+            npt_sync_map_remove(ctx, e);
+         }
+      }
+      mtx_unlock(&ctx->sync_maps.mutex);
+      if (resource)
+         npt_com_release(resource);
+   } while (resource);
+}
+
 /* Takes the entry out of the table; false when there is none, or it is a
  * persistent map, which no UNMAP ends. */
 static bool

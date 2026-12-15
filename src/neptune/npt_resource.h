@@ -50,6 +50,10 @@ npt_resource_map(struct npt_context *ctx,
                  uint32_t *out_row_pitch, uint32_t *out_depth_pitch,
                  uint32_t *out_mapped_size, uint32_t *out_external_cookie);
 
+/* Ends the mappings of an id on its last release. */
+void
+npt_resource_forget_maps(struct npt_context *ctx, uint64_t resource_id);
+
 /* RESOURCE_BIND_D3D11_BUFFER_SHMEM. */
 HRESULT
 npt_resource_bind_d3d11_buffer_shmem(struct npt_context *ctx,

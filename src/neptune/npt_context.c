@@ -23,6 +23,7 @@
 #include "npt_overrides.h"
 #include "npt_profile.h"
 #include "npt_queue.h"
+#include "npt_resource.h"
 #include "npt_ring.h"
 #include "npt_shared.h"
 #include "neptune-protocol/npt_protocol_host_dispatch.h"
@@ -1152,6 +1153,7 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
 
    if (!obj)
       return;
+   npt_resource_forget_maps(ctx, guest_id);
    if (!release) {
       npt_log("reclaim: out of memory, a released object leaks");
       return;
