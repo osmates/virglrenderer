@@ -175,6 +175,12 @@ npt_dispatch_com_release(struct npt_context *ctx,
                          struct npt_cs_decoder *dec,
                          const struct npt_command_header *header)
 {
+   if (header->cmd_size < sizeof(*header) ||
+       header->cmd_size - sizeof(*header) > (size_t)(dec->end - dec->cur)) {
+      npt_log("COM_RELEASE: bad size %u", header->cmd_size);
+      npt_cs_decoder_set_fatal(dec);
+      return;
+   }
    const uint32_t payload = header->cmd_size - sizeof(*header);
    const uint32_t count = payload / sizeof(struct npt_cmd_com_release_wait);
    struct npt_cmd_com_release_wait stack_wait[32];
