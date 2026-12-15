@@ -561,14 +561,16 @@ npt_dispatch_wait_virtqueue_seqno(struct npt_context *ctx,
    if (npt_cs_decoder_get_fatal(dec))
       return;
 
-   struct npt_ring *ring = npt_ring_find_by_id(ctx, cmd.ring_id);
+   struct npt_ring *ring = npt_ring_pin_by_id(ctx, cmd.ring_id);
    if (!ring) {
       npt_log("WAIT_VIRTQUEUE_SEQNO: unknown ring %" PRIu64, cmd.ring_id);
       npt_cs_decoder_set_fatal(dec);
       return;
    }
 
-   if (!npt_ring_wait_virtqueue_seqno(ring, cmd.seqno))
+   const bool reached = npt_ring_wait_virtqueue_seqno(ring, cmd.seqno);
+   npt_ring_unpin(ring);
+   if (!reached)
       npt_cs_decoder_set_fatal(dec);
 }
 

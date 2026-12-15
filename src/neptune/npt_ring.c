@@ -718,7 +718,7 @@ npt_ring_wait_peer_seqno(struct npt_context *ctx, struct npt_ring *self,
    npt_ring_update_peer_wake_at(target);
    atomic_fetch_sub_explicit(&target->peer_waiters, 1, memory_order_relaxed);
    mtx_unlock(&target->mutex);
-   atomic_fetch_sub_explicit(&target->peer_pins, 1, memory_order_release);
+   npt_ring_unpin(target);
 }
 
 /* Caller holds ring->mutex. */
@@ -873,6 +873,38 @@ npt_ring_find_by_id(struct npt_context *ctx, uint64_t ring_id)
    return ring;
 }
 
+struct npt_ring *
+npt_ring_pin_by_id(struct npt_context *ctx, uint64_t ring_id)
+{
+   struct npt_ring *ring = NULL;
+   mtx_lock(&ctx->ring_mutex);
+   list_for_each_entry(struct npt_ring, r, &ctx->rings, head) {
+      if (r->id == ring_id) {
+         atomic_fetch_add_explicit(&r->peer_pins, 1, memory_order_relaxed);
+         ring = r;
+         break;
+      }
+   }
+   mtx_unlock(&ctx->ring_mutex);
+   return ring;
+}
+
+void
+npt_ring_unpin(struct npt_ring *ring)
+{
+   atomic_fetch_sub_explicit(&ring->peer_pins, 1, memory_order_release);
+}
+
+void
+npt_ring_wait_unpinned_locked(struct npt_context *ctx, struct npt_ring *ring)
+{
+   while (atomic_load_explicit(&ring->peer_pins, memory_order_acquire)) {
+      mtx_unlock(&ctx->ring_mutex);
+      thrd_yield();
+      mtx_lock(&ctx->ring_mutex);
+   }
+}
+
 /* Caller holds ctx->ring_mutex, which is dropped while waiting.  Returns
  * the ring with `ring_id`, waiting for the context path to register it
  * when the guest named it before its CREATE_RING was decoded (a queue's
@@ -1018,11 +1050,7 @@ npt_ring_destroy_by_id(struct npt_context *ctx, uint64_t ring_id)
     * under it -- so none can arrive between the last check and the
     * destroy. */
    mtx_lock(&ctx->ring_mutex);
-   while (atomic_load_explicit(&ring->peer_pins, memory_order_acquire)) {
-      mtx_unlock(&ctx->ring_mutex);
-      thrd_yield();
-      mtx_lock(&ctx->ring_mutex);
-   }
+   npt_ring_wait_unpinned_locked(ctx, ring);
    /* Nothing more will ever be decoded here; every deferred release
     * waiting on this ring has what it needs.  Run them outside
     * ring_mutex: a release can reach back into ring-level state. */

@@ -126,7 +126,7 @@ struct npt_ring {
    atomic_uint peer_wake_at;
    struct list_head peer_waits;
    /* Threads that resolved this ring by id and may still touch it;
-    * taken under ctx->ring_mutex, which destroy_by_id waits out. */
+    * taken under ctx->ring_mutex, which a destroy waits out. */
    atomic_uint peer_pins;
 
    /* Deferred COM_RELEASEs waiting for THIS ring's head to pass a
@@ -200,11 +200,23 @@ npt_ring_wake(struct npt_ring *ring);
 bool
 npt_ring_write_extra(struct npt_ring *ring, size_t offset, uint32_t val);
 
-/* Returns NULL on miss.  The returned pointer is stable for the
- * ring's lifetime; lifetime is bounded by caller serialisation with
- * DESTROY_RING (dispatcher holds ctx->ring_mutex). */
+/* Returns NULL on miss.  For the context thread only: it alone destroys
+ * rings, so the pointer is stable there. */
 struct npt_ring *
 npt_ring_find_by_id(struct npt_context *ctx, uint64_t ring_id);
+
+/* Returns NULL on miss.  The ring outlives its DESTROY_RING until
+ * npt_ring_unpin. */
+struct npt_ring *
+npt_ring_pin_by_id(struct npt_context *ctx, uint64_t ring_id);
+
+void
+npt_ring_unpin(struct npt_ring *ring);
+
+/* Wait for the last pin on a stopped ring.  Caller holds ctx->ring_mutex,
+ * which is dropped while waiting. */
+void
+npt_ring_wait_unpinned_locked(struct npt_context *ctx, struct npt_ring *ring);
 
 struct npt_ring *
 npt_ring_lookup_wait_locked(struct npt_context *ctx, uint64_t ring_id);
