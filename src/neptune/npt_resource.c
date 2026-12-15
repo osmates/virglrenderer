@@ -696,7 +696,8 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
                           uint64_t written_range_end)
 {
    /* Bounds check the slot window. */
-   if ((uint64_t)shmem_offset + byte_size > shmem_res->size) {
+   if (shmem_offset > shmem_res->size ||
+       byte_size > shmem_res->size - shmem_offset) {
       npt_log("unmap_resource: slot window [%u, %u+%" PRIu64 ") "
               "exceeds shmem size %zu",
               shmem_offset, shmem_offset, byte_size,

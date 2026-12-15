@@ -160,7 +160,8 @@ npt_heap12_create_from_shmem(struct npt_context *ctx,
       goto err_unpin;
    }
 
-   if ((uint64_t)cmd->shmem_offset + cmd->size > (uint64_t)res->size) {
+   if (cmd->shmem_offset > res->size ||
+       cmd->size > res->size - cmd->shmem_offset) {
       npt_log("create_heap_from_shmem: window [%u, +%" PRIu64
               ") exceeds res %u size %zu",
               cmd->shmem_offset, cmd->size, cmd->shmem_res_id, res->size);
