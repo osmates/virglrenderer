@@ -135,8 +135,9 @@ proxy_socket_wait(const struct proxy_socket *socket, short events, int64_t deadl
    };
 
    while (true) {
+      /* A worker that got no processor time looks once more past the deadline. */
       const int64_t left = deadline - proxy_socket_now_ms();
-      const int ret = left > 0 ? poll(&poll_fd, 1, (int)left) : 0;
+      const int ret = poll(&poll_fd, 1, left > 0 ? (int)left : 0);
       if (ret > 0)
          return true;
       if (!ret) {
