@@ -64,6 +64,12 @@ typedef HRESULT (NPT_STDMETHODCALLTYPE *PFN_npt_lib_D3D12SerializeVersionedRootS
  * backend whose <prefix>native_abi_version differs from DXN_ABI_VERSION is
  * refused at load. */
 
+/* DXMT's own addition to that API, optional: what makes the memory of its
+ * shared textures, and is told its size once DXMT is done with it.  Set
+ * before the first device, called from any thread. */
+typedef int (*PFN_dxmt_set_shared_memory)(int (*create)(uint64_t size),
+                                          void (*release)(uint64_t size));
+
 struct npt_d3d_library {
    void *d3d11_module;
    void *dxgi_module;

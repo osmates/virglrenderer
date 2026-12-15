@@ -21,6 +21,8 @@
 
 #ifdef __APPLE__
 #include <dlfcn.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "neptune/npt_macho.h"
 #endif
@@ -242,6 +244,28 @@ test_library_without_d3d12_degrades(void)
 
 #ifdef __APPLE__
 static int
+test_library_gives_dxmt_shared_memory(void)
+{
+   point_slots_at(fixture("NPT_TEST_BACKEND_D3D11"));
+   struct npt_d3d_library lib;
+   EXPECT(npt_library_init(&lib, false));
+   int (**create)(uint64_t) = dlsym(lib.d3d11_module, "npt_fixture_create");
+   void (**release)(uint64_t) = dlsym(lib.d3d11_module, "npt_fixture_release");
+   EXPECT(create && *create && release && *release);
+
+   const uint64_t size = 4 * (uint64_t)getpagesize();
+   const int fd = (*create)(size);
+   struct stat st;
+   const bool ok = fd >= 0 && !fstat(fd, &st) && (uint64_t)st.st_size == size;
+   (*release)(size);
+   close(fd);
+   npt_library_fini(&lib);
+   clear_slots();
+   EXPECT(ok);
+   return 1;
+}
+
+static int
 test_macho_reads_exports_without_loading(void)
 {
    const char *d3d12 = fixture("NPT_TEST_BACKEND_D3D12");
@@ -280,6 +304,7 @@ main(void)
    RUN_TEST(test_library_binds_d3d12_only_with_the_flag);
    RUN_TEST(test_library_without_d3d12_degrades);
 #ifdef __APPLE__
+   RUN_TEST(test_library_gives_dxmt_shared_memory);
    RUN_TEST(test_macho_reads_exports_without_loading);
 #endif
 

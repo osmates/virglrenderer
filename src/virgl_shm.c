@@ -20,9 +20,8 @@
 
 #include "c11/threads.h"
 
-/* Set before the context's first command and unset after its last thread. */
+static mtx_t channel_mutex = _MTX_INITIALIZER_NP;
 static int channel_fd = -1;
-static mtx_t channel_mutex;
 
 static bool
 channel_send(enum render_memory_op op, uint64_t size)
@@ -78,11 +77,12 @@ channel_receive(void)
 int
 virgl_shm_create(uint64_t size, const char *name)
 {
-   if (channel_fd < 0)
-      return os_create_anonymous_file(size, name);
-
+   int fd = -1;
    mtx_lock(&channel_mutex);
-   const int fd = channel_send(RENDER_MEMORY_OP_ALLOCATE, size) ? channel_receive() : -1;
+   if (channel_fd < 0)
+      fd = os_create_anonymous_file(size, name);
+   else if (channel_send(RENDER_MEMORY_OP_ALLOCATE, size))
+      fd = channel_receive();
    mtx_unlock(&channel_mutex);
    return fd;
 }
@@ -90,30 +90,28 @@ virgl_shm_create(uint64_t size, const char *name)
 void
 virgl_shm_release(uint64_t size)
 {
-   if (channel_fd < 0)
-      return;
-
    mtx_lock(&channel_mutex);
-   channel_send(RENDER_MEMORY_OP_RELEASE, size);
+   if (channel_fd >= 0)
+      channel_send(RENDER_MEMORY_OP_RELEASE, size);
    mtx_unlock(&channel_mutex);
 }
 
 void
 virgl_shm_init_channel(int fd)
 {
-   mtx_init(&channel_mutex, mtx_plain);
+   mtx_lock(&channel_mutex);
    channel_fd = fd;
+   mtx_unlock(&channel_mutex);
 }
 
 void
 virgl_shm_fini_channel(void)
 {
-   if (channel_fd < 0)
-      return;
-
-   close(channel_fd);
+   mtx_lock(&channel_mutex);
+   if (channel_fd >= 0)
+      close(channel_fd);
    channel_fd = -1;
-   mtx_destroy(&channel_mutex);
+   mtx_unlock(&channel_mutex);
 }
 
 #else /* RENDER_CONTEXT_MEMORY_SOCKET */

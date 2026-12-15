@@ -10,7 +10,7 @@
 
 /* Shared memory of a context.  A context process in a sandbox that refuses
  * shm_open asks the proxy for it, over the socket virgl_shm_init_channel
- * takes; any other process makes its own. */
+ * takes; any other process makes its own.  Any thread may call these. */
 
 /* Returns a descriptor the caller owns, or -1. */
 int

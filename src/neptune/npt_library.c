@@ -8,6 +8,8 @@
 
 #include "npt_library.h"
 
+#include "virgl_shm.h"
+
 #include <stdio.h>
 
 #ifdef HAVE_DLFCN_H
@@ -105,6 +107,12 @@ npt_library_check_abi(void *mod, const char *prefix, const char *what)
 }
 
 #ifdef __APPLE__
+static int
+npt_library_create_shared_memory(uint64_t size)
+{
+   return virgl_shm_create(size, "npt-shared");
+}
+
 /* Bind the backend's embedder API from the loaded umbrella.  d3dmetal
  * prefixes its exports dmn_, dxmt prefixes them dxmt_; probing each
  * prefix's native_abi_version (which every backend exports) identifies the
@@ -181,6 +189,17 @@ npt_library_load_embedder_api(struct npt_d3d_library *lib, bool d3d12)
          ((union { void *p; PFN_dxn_set_executable_path f; }){
             .p = npt_library_embedder_sym_optional(
                mod, prefix, DXN_SYM_SET_EXECUTABLE_PATH) }).f;
+
+      /* DXMT makes the memory of a shared texture itself, with a shm_open
+       * that a context's sandbox refuses. */
+      if (lib->backend == NPT_BACKEND_DXMT) {
+         PFN_dxmt_set_shared_memory set_shared_memory =
+            ((union { void *p; PFN_dxmt_set_shared_memory f; }){
+               .p = npt_library_embedder_sym_optional(
+                  mod, prefix, "set_shared_memory") }).f;
+         if (set_shared_memory)
+            set_shared_memory(npt_library_create_shared_memory, virgl_shm_release);
+      }
       return true;
    }
    npt_log("backend embedder API (dmn_/dxmt_" DXN_SYM_NATIVE_ABI_VERSION
