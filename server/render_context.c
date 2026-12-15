@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -508,6 +509,15 @@ render_context_main(const struct render_context_args *args)
    struct render_context ctx;
 
    assert(args->valid && args->ctx_id && args->ctx_fd >= 0);
+
+#if defined(__APPLE__) && defined(ENABLE_RENDER_SERVER_WORKER_PROCESS)
+   /* A context starts no program, and App Sandbox alone would let it. */
+   if (setrlimit(RLIMIT_NPROC, &(struct rlimit){ 0, 0 })) {
+      render_log("failed to forbid processes: %s", strerror(errno));
+      close(args->ctx_fd);
+      return false;
+   }
+#endif
 
    if (!render_state_init(args->init_flags)) {
       close(args->ctx_fd);
