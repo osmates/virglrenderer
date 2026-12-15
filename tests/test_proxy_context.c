@@ -773,6 +773,28 @@ test_early_fences_retire_once(void)
 }
 
 static int
+test_waiting_replies_are_taken_past_the_deadline(void)
+{
+   int fds[2];
+   EXPECT(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+   struct proxy_socket sockets[2];
+   for (int i = 0; i < 2; i++)
+      proxy_socket_init(&sockets[i], fds[i]);
+   sockets[0].timeout_ms = 0;
+
+   const uint32_t sent[2] = { 1, 2 };
+   uint32_t received[2] = { 0 };
+   EXPECT(proxy_socket_send_request(&sockets[1], sent, sizeof(sent)));
+   EXPECT(proxy_socket_receive_reply(&sockets[0], received, sizeof(received)));
+   EXPECT(!memcmp(sent, received, sizeof(sent)));
+   EXPECT(!proxy_socket_receive_reply(&sockets[0], received, sizeof(received)));
+
+   for (int i = 0; i < 2; i++)
+      proxy_socket_fini(&sockets[i]);
+   return 1;
+}
+
+static int
 test_silent_server_makes_no_context(void)
 {
    struct proxy_socket *socket = &proxy_renderer.client->socket;
@@ -869,6 +891,7 @@ main(void)
    RUN_TEST(test_misframed_replies_end_the_context);
    RUN_TEST(test_late_descriptors_are_counted);
    RUN_TEST(test_slow_contexts_are_cut_off);
+   RUN_TEST(test_waiting_replies_are_taken_past_the_deadline);
    RUN_TEST(test_unread_fences_are_cut_off);
    RUN_TEST(test_early_fences_retire_once);
    RUN_TEST(test_gone_context_leaves_the_proxy_idle);
