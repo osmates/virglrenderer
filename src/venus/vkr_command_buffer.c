@@ -7,6 +7,7 @@
 
 #include "vkr_command_buffer_gen.h"
 #include "vkr_descriptor_set.h"
+#include "vkr_image.h"
 #include "vkr_physical_device.h"
 #include "vkr_pipeline.h"
 #include "vkr_query_pool.h"
@@ -160,6 +161,14 @@ vkr_clear_rects_fit(const VkPhysicalDeviceLimits *limits,
    }
    return true;
 }
+
+/* for the regions of any copy, blit or resolve */
+#define VKR_CMD_REQUIRE_LAYERS(image, regions, count, member)                            \
+   do {                                                                                  \
+      const struct vkr_image *_img = vkr_image_from_handle(image);                       \
+      for (uint32_t _i = 0; _i < (count); _i++)                                          \
+         VKR_CMD_REQUIRE(vkr_image_layers_fit(_img, &(regions)[_i].member));             \
+   } while (0)
 
 static void
 vkr_dispatch_vkCreateCommandPool(struct vn_dispatch_context *dispatch,
@@ -475,6 +484,10 @@ static void
 vkr_dispatch_vkCmdCopyImage(struct vn_dispatch_context *dispatch,
                             struct vn_command_vkCmdCopyImage *args)
 {
+   VKR_CMD_REQUIRE_LAYERS(args->srcImage, args->pRegions, args->regionCount,
+                          srcSubresource);
+   VKR_CMD_REQUIRE_LAYERS(args->dstImage, args->pRegions, args->regionCount,
+                          dstSubresource);
    VKR_CMD_CALL(CmdCopyImage, args, args->srcImage, args->srcImageLayout, args->dstImage,
                 args->dstImageLayout, args->regionCount, args->pRegions);
 }
@@ -483,6 +496,11 @@ static void
 vkr_dispatch_vkCmdCopyImage2(struct vn_dispatch_context *dispatch,
                              struct vn_command_vkCmdCopyImage2 *args)
 {
+   const VkCopyImageInfo2 *info = args->pCopyImageInfo;
+   VKR_CMD_REQUIRE_LAYERS(info->srcImage, info->pRegions, info->regionCount,
+                          srcSubresource);
+   VKR_CMD_REQUIRE_LAYERS(info->dstImage, info->pRegions, info->regionCount,
+                          dstSubresource);
    VKR_CMD_CALL(CmdCopyImage2, args, args->pCopyImageInfo);
 }
 
@@ -490,6 +508,10 @@ static void
 vkr_dispatch_vkCmdBlitImage(struct vn_dispatch_context *dispatch,
                             struct vn_command_vkCmdBlitImage *args)
 {
+   VKR_CMD_REQUIRE_LAYERS(args->srcImage, args->pRegions, args->regionCount,
+                          srcSubresource);
+   VKR_CMD_REQUIRE_LAYERS(args->dstImage, args->pRegions, args->regionCount,
+                          dstSubresource);
    VKR_CMD_CALL(CmdBlitImage, args, args->srcImage, args->srcImageLayout, args->dstImage,
                 args->dstImageLayout, args->regionCount, args->pRegions, args->filter);
 }
@@ -498,6 +520,11 @@ static void
 vkr_dispatch_vkCmdBlitImage2(struct vn_dispatch_context *dispatch,
                              struct vn_command_vkCmdBlitImage2 *args)
 {
+   const VkBlitImageInfo2 *info = args->pBlitImageInfo;
+   VKR_CMD_REQUIRE_LAYERS(info->srcImage, info->pRegions, info->regionCount,
+                          srcSubresource);
+   VKR_CMD_REQUIRE_LAYERS(info->dstImage, info->pRegions, info->regionCount,
+                          dstSubresource);
    VKR_CMD_CALL(CmdBlitImage2, args, args->pBlitImageInfo);
 }
 
@@ -505,6 +532,8 @@ static void
 vkr_dispatch_vkCmdCopyBufferToImage(struct vn_dispatch_context *dispatch,
                                     struct vn_command_vkCmdCopyBufferToImage *args)
 {
+   VKR_CMD_REQUIRE_LAYERS(args->dstImage, args->pRegions, args->regionCount,
+                          imageSubresource);
    VKR_CMD_CALL(CmdCopyBufferToImage, args, args->srcBuffer, args->dstImage,
                 args->dstImageLayout, args->regionCount, args->pRegions);
 }
@@ -513,6 +542,9 @@ static void
 vkr_dispatch_vkCmdCopyBufferToImage2(struct vn_dispatch_context *dispatch,
                                      struct vn_command_vkCmdCopyBufferToImage2 *args)
 {
+   const VkCopyBufferToImageInfo2 *info = args->pCopyBufferToImageInfo;
+   VKR_CMD_REQUIRE_LAYERS(info->dstImage, info->pRegions, info->regionCount,
+                          imageSubresource);
    VKR_CMD_CALL(CmdCopyBufferToImage2, args, args->pCopyBufferToImageInfo);
 }
 
@@ -520,6 +552,8 @@ static void
 vkr_dispatch_vkCmdCopyImageToBuffer(struct vn_dispatch_context *dispatch,
                                     struct vn_command_vkCmdCopyImageToBuffer *args)
 {
+   VKR_CMD_REQUIRE_LAYERS(args->srcImage, args->pRegions, args->regionCount,
+                          imageSubresource);
    VKR_CMD_CALL(CmdCopyImageToBuffer, args, args->srcImage, args->srcImageLayout,
                 args->dstBuffer, args->regionCount, args->pRegions);
 }
@@ -528,6 +562,9 @@ static void
 vkr_dispatch_vkCmdCopyImageToBuffer2(struct vn_dispatch_context *dispatch,
                                      struct vn_command_vkCmdCopyImageToBuffer2 *args)
 {
+   const VkCopyImageToBufferInfo2 *info = args->pCopyImageToBufferInfo;
+   VKR_CMD_REQUIRE_LAYERS(info->srcImage, info->pRegions, info->regionCount,
+                          imageSubresource);
    VKR_CMD_CALL(CmdCopyImageToBuffer2, args, args->pCopyImageToBufferInfo);
 }
 
@@ -551,6 +588,8 @@ static void
 vkr_dispatch_vkCmdClearColorImage(struct vn_dispatch_context *dispatch,
                                   struct vn_command_vkCmdClearColorImage *args)
 {
+   VKR_CMD_REQUIRE(vkr_image_ranges_fit(vkr_image_from_handle(args->image), args->pRanges,
+                                        args->rangeCount));
    VKR_CMD_CALL(CmdClearColorImage, args, args->image, args->imageLayout, args->pColor,
                 args->rangeCount, args->pRanges);
 }
@@ -560,6 +599,8 @@ vkr_dispatch_vkCmdClearDepthStencilImage(
    struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdClearDepthStencilImage *args)
 {
+   VKR_CMD_REQUIRE(vkr_image_ranges_fit(vkr_image_from_handle(args->image), args->pRanges,
+                                        args->rangeCount));
    VKR_CMD_CALL(CmdClearDepthStencilImage, args, args->image, args->imageLayout,
                 args->pDepthStencil, args->rangeCount, args->pRanges);
 }
@@ -596,6 +637,10 @@ static void
 vkr_dispatch_vkCmdResolveImage(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdResolveImage *args)
 {
+   VKR_CMD_REQUIRE_LAYERS(args->srcImage, args->pRegions, args->regionCount,
+                          srcSubresource);
+   VKR_CMD_REQUIRE_LAYERS(args->dstImage, args->pRegions, args->regionCount,
+                          dstSubresource);
    VKR_CMD_CALL(CmdResolveImage, args, args->srcImage, args->srcImageLayout,
                 args->dstImage, args->dstImageLayout, args->regionCount, args->pRegions);
 }
@@ -604,6 +649,11 @@ static void
 vkr_dispatch_vkCmdResolveImage2(struct vn_dispatch_context *dispatch,
                                 struct vn_command_vkCmdResolveImage2 *args)
 {
+   const VkResolveImageInfo2 *info = args->pResolveImageInfo;
+   VKR_CMD_REQUIRE_LAYERS(info->srcImage, info->pRegions, info->regionCount,
+                          srcSubresource);
+   VKR_CMD_REQUIRE_LAYERS(info->dstImage, info->pRegions, info->regionCount,
+                          dstSubresource);
    VKR_CMD_CALL(CmdResolveImage2, args, args->pResolveImageInfo);
 }
 

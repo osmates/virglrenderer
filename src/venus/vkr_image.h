@@ -20,6 +20,16 @@ struct vkr_image {
 };
 VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
 
+/* of a copy, a blit or a resolve */
+bool
+vkr_image_layers_fit(const struct vkr_image *img, const VkImageSubresourceLayers *layers);
+
+/* of a clear */
+bool
+vkr_image_ranges_fit(const struct vkr_image *img,
+                     const VkImageSubresourceRange *ranges,
+                     uint32_t count);
+
 struct vkr_image_view {
    struct vkr_object base;
 

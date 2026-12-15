@@ -115,10 +115,7 @@ vkr_image_region_fits(const struct vkr_image *img,
                       const VkOffset3D *offset,
                       const VkExtent3D *extent)
 {
-   if (!img || layers->mipLevel >= img->mip_levels || !layers->layerCount ||
-       layers->baseArrayLayer >= img->array_layers ||
-       (layers->layerCount != VK_REMAINING_ARRAY_LAYERS &&
-        !vkr_range_fits(layers->baseArrayLayer, layers->layerCount, img->array_layers)))
+   if (!vkr_image_layers_fit(img, layers))
       return false;
 
    return offset->x >= 0 && offset->y >= 0 && offset->z >= 0 && extent->width &&

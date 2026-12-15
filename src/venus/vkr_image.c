@@ -323,24 +323,31 @@ vkr_format_get_aspects(VkFormat format)
    }
 }
 
+/* Drivers keep an array entry for each bit. */
+static bool
+vkr_image_aspects_fit(const struct vkr_image *img, VkImageAspectFlags aspects)
+{
+   return aspects && !(aspects & ~vkr_format_get_aspects(img->format)) &&
+          (util_bitcount(aspects) == 1 ||
+           aspects == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
+}
+
 /* 0 for a view whose aspects or format the image doesn't have */
 static uint32_t
 vkr_image_view_planes(const struct vkr_image *img, const VkImageViewCreateInfo *info)
 {
-   const VkImageAspectFlags image_aspects = vkr_format_get_aspects(img->format);
    const VkImageAspectFlags aspects = info->subresourceRange.aspectMask;
    const uint32_t image_planes = vkr_format_get_plane_count(img->format);
 
-   bool fits;
-   if (image_aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
-      fits = aspects && !(aspects & ~image_aspects) && info->format == img->format;
-   } else if (image_planes > 1 && aspects == VK_IMAGE_ASPECT_COLOR_BIT) {
+   if (image_planes > 1 && aspects == VK_IMAGE_ASPECT_COLOR_BIT)
       return info->format == img->format ? image_planes : 0;
-   } else {
-      fits = util_bitcount(aspects) == 1 && (aspects & image_aspects) &&
-             vkr_format_get_plane_count(info->format) == 1;
-   }
-   return fits ? 1 : 0;
+   if (!vkr_image_aspects_fit(img, aspects) ||
+       vkr_format_get_plane_count(info->format) != 1)
+      return 0;
+   if ((aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) &&
+       info->format != img->format)
+      return 0;
+   return 1;
 }
 
 static bool
@@ -349,6 +356,34 @@ vkr_subresources_fit(uint32_t first, uint32_t count, uint32_t size)
    STATIC_ASSERT(VK_REMAINING_MIP_LEVELS == VK_REMAINING_ARRAY_LAYERS);
    return count == VK_REMAINING_MIP_LEVELS ? first < size
                                            : count && vkr_range_fits(first, count, size);
+}
+
+bool
+vkr_image_layers_fit(const struct vkr_image *img, const VkImageSubresourceLayers *layers)
+{
+   return img && vkr_image_aspects_fit(img, layers->aspectMask) &&
+          layers->mipLevel < img->mip_levels &&
+          vkr_subresources_fit(layers->baseArrayLayer, layers->layerCount,
+                               img->array_layers);
+}
+
+bool
+vkr_image_ranges_fit(const struct vkr_image *img,
+                     const VkImageSubresourceRange *ranges,
+                     uint32_t count)
+{
+   if (!img)
+      return false;
+
+   for (uint32_t i = 0; i < count; i++) {
+      if (!vkr_image_aspects_fit(img, ranges[i].aspectMask) ||
+          !vkr_subresources_fit(ranges[i].baseMipLevel, ranges[i].levelCount,
+                                img->mip_levels) ||
+          !vkr_subresources_fit(ranges[i].baseArrayLayer, ranges[i].layerCount,
+                                img->array_layers))
+         return false;
+   }
+   return true;
 }
 
 static bool
