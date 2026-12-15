@@ -612,6 +612,94 @@ test_slow_contexts_are_cut_off(void)
    return 1;
 }
 
+static atomic_bool stop_flood;
+
+static void *
+flood_thread(void *arg)
+{
+   static const char junk[65536];
+   const int fd = *(int *)arg;
+   while (!stop_flood)
+      write(fd, junk, sizeof(junk));
+   return NULL;
+}
+
+/* Event rings' fences go over a socket of their own, which a context may leave unread. */
+static int
+test_unread_fences_are_cut_off(void)
+{
+   struct peer peer;
+   EXPECT(peer_start(&peer));
+   struct proxy_context *ctx = proxy_of(&peer);
+   const uint32_t event_ring = PROXY_CONTEXT_TIMELINE_COUNT / 2;
+   EXPECT(!peer.base->submit_fence(peer.base, 0, event_ring, 0));
+   EXPECT(ctx->fence_socket.fd >= 0);
+   ctx->fence_socket.timeout_ms = SHORT_TIMEOUT_MS;
+   ctx->socket.timeout_ms = SHORT_TIMEOUT_MS;
+
+   const int64_t start = now_ms();
+   int submitted = 1;
+   while (submitted < 100000 &&
+          !peer.base->submit_fence(peer.base, 0, event_ring, submitted))
+      submitted++;
+   EXPECT(submitted < 100000);
+   EXPECT(now_ms() - start < SHORT_TIMEOUT_MS * 10);
+   EXPECT(ctx->fence_socket.fd < 0 && !proxy_socket_is_connected(&ctx->socket));
+   peer_stop(&peer);
+   return 1;
+}
+
+struct racer {
+   atomic_uint *seqno;
+   int event_fd;
+};
+
+static void *
+race_thread(void *arg)
+{
+   const struct racer *racer = arg;
+   const uint64_t one = 1;
+   /* ahead of every fence there will be, and never the same, which would be no progress */
+   for (uint32_t seqno = 1u << 30; !stop_flood; seqno++) {
+      atomic_store(racer->seqno, seqno);
+      write(racer->event_fd, &one, sizeof(one));
+   }
+   return NULL;
+}
+
+/* A context that moves its seqnos ahead retires a fence whose request never went out. */
+static int
+test_early_fences_retire_once(void)
+{
+   struct peer peer;
+   EXPECT(peer_start(&peer));
+   struct proxy_context *ctx = proxy_of(&peer);
+   ctx->socket.timeout_ms = SHORT_TIMEOUT_MS;
+   retired_fences = 0;
+   atomic_uint *seqnos = mmap(NULL, sizeof(*seqnos) * PROXY_CONTEXT_TIMELINE_COUNT,
+                              PROT_READ | PROT_WRITE, MAP_SHARED, peer.shmem_fd, 0);
+   EXPECT(seqnos != MAP_FAILED);
+   struct racer racer = { .seqno = &seqnos[0], .event_fd = peer.event_fd };
+   stop_flood = false;
+   pthread_t thread;
+   pthread_create(&thread, NULL, race_thread, &racer);
+
+   int submitted = 0;
+   while (submitted < 100000 && proxy_socket_is_connected(&ctx->socket)) {
+      EXPECT(!peer.base->submit_fence(peer.base, 0, 0, submitted));
+      submitted++;
+   }
+   EXPECT(submitted < 100000);
+   for (int i = 0; i < 200 && retired_fences < submitted; i++)
+      usleep(10000);
+   stop_flood = true;
+   pthread_join(thread, NULL);
+   munmap(seqnos, sizeof(*seqnos) * PROXY_CONTEXT_TIMELINE_COUNT);
+   peer_stop(&peer);
+   EXPECT(retired_fences == submitted);
+   return 1;
+}
+
 static int
 test_silent_server_makes_no_context(void)
 {
@@ -659,24 +747,14 @@ test_gone_context_leaves_the_proxy_idle(void)
    return 1;
 }
 
-static atomic_bool stop_flood;
-
-static void *
-flood_thread(void *arg)
-{
-   static const char junk[65536];
-   const int fd = *(int *)arg;
-   while (!stop_flood)
-      write(fd, junk, sizeof(junk));
-   return NULL;
-}
-
 static int
 test_flooded_eventfd_ends_with_the_context(void)
 {
    struct peer peer;
    EXPECT(peer_start(&peer));
    stop_flood = false;
+   /* the flag is the context's to clear, as both ends of its passing share it */
+   fcntl(peer.event_fd, F_SETFL, 0);
    pthread_t threads[4];
    for (int i = 0; i < 4; i++)
       pthread_create(&threads[i], NULL, flood_thread, &peer.event_fd);
@@ -717,6 +795,8 @@ main(void)
    RUN_TEST(test_misframed_replies_end_the_context);
    RUN_TEST(test_late_descriptors_are_counted);
    RUN_TEST(test_slow_contexts_are_cut_off);
+   RUN_TEST(test_unread_fences_are_cut_off);
+   RUN_TEST(test_early_fences_retire_once);
    RUN_TEST(test_gone_context_leaves_the_proxy_idle);
    RUN_TEST(test_flooded_eventfd_ends_with_the_context);
    RUN_TEST(test_silent_server_makes_no_context);

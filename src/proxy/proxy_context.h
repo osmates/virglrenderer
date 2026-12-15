@@ -38,10 +38,10 @@ struct proxy_context {
     * write end of a socketpair whose read end a dedicated server thread
     * drains, so arrival-order-tolerant fences (Neptune event rings)
     * register without queueing behind the worker's dispatch backlog.
-    * -1 = not attached yet, -2 = attach failed / channel dead (all
+    * fd -1 = not attached yet, -2 = attach failed / channel dead (all
     * fences then take the synchronous main-socket path).  Written only
     * from the submit_fence caller thread. */
-   int fence_socket_fd;
+   struct proxy_socket fence_socket;
 
    /* this tracks resources early attached in get_blob */
    struct hash_table *resource_table;
@@ -73,7 +73,8 @@ struct proxy_context {
       /* when VIRGL_RENDERER_ASYNC_FENCE_CB is also set */
       thrd_t thread;
       bool created;
-      atomic_bool stop;
+      /* the context holds the other eventfd's write end, and could keep it full */
+      struct virgl_eventfd stop_eventfd;
    } sync_thread;
 };
 

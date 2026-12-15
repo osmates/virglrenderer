@@ -415,3 +415,13 @@ proxy_socket_send_request_with_fds(struct proxy_socket *socket,
 {
    return proxy_socket_send_request_internal(socket, data, size, fds, fd_count);
 }
+
+bool
+proxy_socket_send_record(struct proxy_socket *socket, const void *data, size_t size)
+{
+   const int64_t deadline = proxy_socket_now_ms() + socket->timeout_ms;
+   const bool ok = proxy_socket_send_part(socket, data, size, deadline, NULL, 0);
+   if (!ok)
+      proxy_socket_shutdown(socket);
+   return ok;
+}

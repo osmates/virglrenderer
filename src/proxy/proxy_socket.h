@@ -66,6 +66,10 @@ proxy_socket_receive_reply_with_fds(struct proxy_socket *socket,
 bool
 proxy_socket_send_request(struct proxy_socket *socket, const void *data, size_t size);
 
+/* With no header, for a socket whose peer reads records of one size. */
+bool
+proxy_socket_send_record(struct proxy_socket *socket, const void *data, size_t size);
+
 bool
 proxy_socket_send_request_with_fds(struct proxy_socket *socket,
                                    const void *data,

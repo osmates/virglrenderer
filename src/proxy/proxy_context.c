@@ -172,7 +172,7 @@ static int
 proxy_context_sync_thread(void *arg)
 {
    struct proxy_context *ctx = arg;
-   struct pollfd poll_fds[2] = {
+   struct pollfd poll_fds[3] = {
       [0] = {
          .fd = ctx->sync_thread.fence_eventfd.read_fd,
          .events = POLLIN,
@@ -182,11 +182,15 @@ proxy_context_sync_thread(void *arg)
          /* macOS reports a hangup only when asked */
          .events = POLLHUP,
       },
+      [2] = {
+         .fd = ctx->sync_thread.stop_eventfd.read_fd,
+         .events = POLLIN,
+      },
    };
 
    assert(proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB);
 
-   while (!ctx->sync_thread.stop) {
+   while (true) {
       const int ret = poll(poll_fds, ARRAY_SIZE(poll_fds), -1);
       if (ret <= 0) {
          if (ret < 0 && (errno == EINTR || errno == EAGAIN))
@@ -197,6 +201,8 @@ proxy_context_sync_thread(void *arg)
       }
 
       const uint64_t busy_mask = proxy_context_retire_fences_internal(ctx);
+      if (poll_fds[2].revents)
+         break;
 
       /* Nothing follows a hangup, which poll would report again at once. */
       if (poll_fds[1].revents && !busy_mask)
@@ -236,10 +242,6 @@ proxy_context_fence_socket_attach(struct proxy_context *ctx)
       if (flags >= 0)
          fcntl(fds[i], F_SETFD, flags | FD_CLOEXEC);
    }
-#ifdef SO_NOSIGPIPE
-   const int one = 1;
-   setsockopt(fds[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
 
    const struct render_context_op_attach_fence_socket_request req = {
       .header.op = RENDER_CONTEXT_OP_ATTACH_FENCE_SOCKET,
@@ -252,7 +254,7 @@ proxy_context_fence_socket_attach(struct proxy_context *ctx)
       return false;
    }
    close(fds[1]);
-   ctx->fence_socket_fd = fds[0];
+   proxy_socket_init(&ctx->fence_socket, fds[0]);
    return true;
 }
 
@@ -262,9 +264,9 @@ proxy_context_fence_oob_submit(struct proxy_context *ctx,
                                uint32_t ring_idx,
                                uint32_t seqno)
 {
-   if (ctx->fence_socket_fd == -1 && !proxy_context_fence_socket_attach(ctx))
-      ctx->fence_socket_fd = -2;
-   if (ctx->fence_socket_fd < 0)
+   if (ctx->fence_socket.fd == -1 && !proxy_context_fence_socket_attach(ctx))
+      ctx->fence_socket.fd = -2;
+   if (ctx->fence_socket.fd < 0)
       return false;
 
    const struct render_context_op_submit_fence_request req = {
@@ -273,27 +275,13 @@ proxy_context_fence_oob_submit(struct proxy_context *ctx,
       .ring_index = ring_idx,
       .seqno = seqno,
    };
-   const uint8_t *cur = (const uint8_t *)&req;
-   size_t left = sizeof(req);
-   while (left) {
-#ifdef MSG_NOSIGNAL
-      const ssize_t s = send(ctx->fence_socket_fd, cur, left, MSG_NOSIGNAL);
-#else
-      const ssize_t s = send(ctx->fence_socket_fd, cur, left, 0);
-#endif
-      if (s < 0) {
-         if (errno == EINTR || errno == EAGAIN)
-            continue;
-         proxy_log("fence channel: send failed (errno %d); falling back to "
-                   "the main socket", errno);
-         close(ctx->fence_socket_fd);
-         ctx->fence_socket_fd = -2;
-         return false;
-      }
-      cur += s;
-      left -= (size_t)s;
-   }
-   return true;
+   if (proxy_socket_send_record(&ctx->fence_socket, &req, sizeof(req)))
+      return true;
+
+   proxy_log("fence channel: send failed; falling back to the main socket");
+   proxy_socket_fini(&ctx->fence_socket);
+   ctx->fence_socket.fd = -2;
+   return false;
 }
 
 static int
@@ -347,11 +335,20 @@ proxy_context_submit_fence(struct virgl_context *base,
    if (proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
       mtx_lock(&ctx->timeline_mutex);
 
-   list_del(&fence->head);
-   ctx->timeline_busy_mask = old_busy_mask;
+   /* the context moves the seqnos, so its fence may have retired before this */
+   bool pending = false;
+   list_for_each_entry (struct proxy_fence, other, &timeline->fences, head)
+      pending |= other == fence;
+   if (pending) {
+      list_del(&fence->head);
+      ctx->timeline_busy_mask = old_busy_mask;
+   }
 
    if (proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
       mtx_unlock(&ctx->timeline_mutex);
+
+   if (!pending)
+      return 0;
 
    proxy_context_free_fence(ctx, fence);
    proxy_log("failed to submit fence");
@@ -704,19 +701,19 @@ proxy_context_destroy(struct virgl_context *base)
    if (!proxy_client_destroy_context(ctx->client, ctx->base.ctx_id))
       proxy_log("failed to destroy ctx %d", ctx->base.ctx_id);
 
-   if (ctx->fence_socket_fd >= 0)
-      close(ctx->fence_socket_fd);
+   if (ctx->fence_socket.fd >= 0)
+      proxy_socket_fini(&ctx->fence_socket);
 
    proxy_memory_fini(&ctx->memory);
 
    if (ctx->sync_thread.fence_eventfd.read_fd >= 0) {
       if (ctx->sync_thread.created) {
-         ctx->sync_thread.stop = true;
-         write_eventfd(ctx->sync_thread.fence_eventfd.write_fd, 1);
+         write_eventfd(ctx->sync_thread.stop_eventfd.write_fd, 1);
          thrd_join(ctx->sync_thread.thread, NULL);
       }
 
       close_eventfd(&ctx->sync_thread.fence_eventfd);
+      close_eventfd(&ctx->sync_thread.stop_eventfd);
    }
 
    if (ctx->shmem.ptr)
@@ -779,6 +776,11 @@ proxy_context_init_fencing(struct proxy_context *ctx)
    }
 
    if (proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB) {
+      if (create_eventfd(0, &ctx->sync_thread.stop_eventfd)) {
+         proxy_log("failed to create stop eventfd");
+         return false;
+      }
+
       int ret = thrd_create(&ctx->sync_thread.thread, proxy_context_sync_thread, ctx);
       if (ret != thrd_success) {
          proxy_log("failed to create sync thread");
@@ -911,7 +913,7 @@ proxy_context_create(uint32_t ctx_id,
    ctx->client = client;
    proxy_socket_init(&ctx->socket, ctx_fd);
    ctx->capset_id = capset_id;
-   ctx->fence_socket_fd = -1;
+   ctx->fence_socket.fd = -1;
    ctx->memory.fd = -1;
    ctx->shmem.fd = -1;
    mtx_init(&ctx->timeline_mutex, mtx_plain);
@@ -919,6 +921,8 @@ proxy_context_create(uint32_t ctx_id,
    list_inithead(&ctx->free_fences);
    ctx->sync_thread.fence_eventfd.read_fd = -1;
    ctx->sync_thread.fence_eventfd.write_fd = -1;
+   ctx->sync_thread.stop_eventfd.read_fd = -1;
+   ctx->sync_thread.stop_eventfd.write_fd = -1;
 
    if (!proxy_context_init(ctx, ctx_flags)) {
       proxy_context_destroy(&ctx->base);
