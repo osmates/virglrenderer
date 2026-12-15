@@ -68,7 +68,7 @@ struct proxy_context {
       /* when VIRGL_RENDERER_ASYNC_FENCE_CB is also set */
       thrd_t thread;
       bool created;
-      bool stop;
+      atomic_bool stop;
    } sync_thread;
 };
 

@@ -141,7 +141,8 @@ proxy_context_retire_timeline_fences_locked(struct proxy_context *ctx,
    return true;
 }
 
-static void
+/* Returns the timelines that still have fences. */
+static uint64_t
 proxy_context_retire_fences_internal(struct proxy_context *ctx)
 {
    if (ctx->sync_thread.fence_eventfd.read_fd >= 0)
@@ -163,6 +164,8 @@ proxy_context_retire_fences_internal(struct proxy_context *ctx)
 
    if (proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
       mtx_unlock(&ctx->timeline_mutex);
+
+   return new_busy_mask;
 }
 
 static int
@@ -176,6 +179,8 @@ proxy_context_sync_thread(void *arg)
       },
       [1] = {
          .fd = ctx->socket.fd,
+         /* macOS reports a hangup only when asked */
+         .events = POLLHUP,
       },
    };
 
@@ -191,7 +196,11 @@ proxy_context_sync_thread(void *arg)
          break;
       }
 
-      proxy_context_retire_fences_internal(ctx);
+      const uint64_t busy_mask = proxy_context_retire_fences_internal(ctx);
+
+      /* Nothing follows a hangup, which poll would report again at once. */
+      if (poll_fds[1].revents && !busy_mask)
+         poll_fds[1].fd = -1;
    }
 
    return 0;
@@ -418,6 +427,14 @@ validate_resource_fd_shm(int fd, uint64_t expected_size)
       proxy_log("failed to fstat shm fd");
       return false;
    }
+#ifdef __APPLE__
+   /* Alone among descriptors a POSIX shm has no file type, and it never
+    * shrinks, where a file could under the mappings made of it. */
+   if (st.st_mode & S_IFMT) {
+      proxy_log("fd of type 0%o is no shm", st.st_mode & S_IFMT);
+      return false;
+   }
+#endif
    if ((uint64_t)st.st_size < expected_size) {
       proxy_log("shm size(%" PRIu64 ") smaller than expected(%" PRIu64 ")",
                 (uint64_t)st.st_size, expected_size);
@@ -519,6 +536,7 @@ proxy_context_get_blob(struct virgl_context *base,
 
    bool reply_fd_valid = false;
    switch (reply.fd_type) {
+#ifndef __APPLE__
    case VIRGL_RESOURCE_FD_DMABUF:
       /* TODO validate the fd is dmabuf >= blob_size */
       reply_fd_valid = true;
@@ -527,6 +545,7 @@ proxy_context_get_blob(struct virgl_context *base,
       /* this will be validated when imported by the client */
       reply_fd_valid = true;
       break;
+#endif
    case VIRGL_RESOURCE_FD_SHM:
       /* validate the seals and size here */
       reply_fd_valid = !add_required_seals_to_fd(reply_fd) &&
@@ -535,6 +554,8 @@ proxy_context_get_blob(struct virgl_context *base,
    default:
       break;
    }
+   if (reply.map_info > VIRGL_RENDERER_MAP_CACHE_WC)
+      reply_fd_valid = false;
    if (!reply_fd_valid) {
       proxy_log("invalid fd type %d for blob %" PRIu64, reply.fd_type, blob_id);
       close(reply_fd);

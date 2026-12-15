@@ -6,10 +6,12 @@
 #include "proxy_socket.h"
 #include "server/render_protocol.h"
 
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 #define PROXY_SOCKET_MAX_FD_COUNT 8
@@ -56,10 +58,14 @@ proxy_socket_is_valid(int fd)
 void
 proxy_socket_init(struct proxy_socket *socket, int fd)
 {
-   /* TODO make fd non-blocking and perform io with timeout */
    assert(fd >= 0);
+#ifdef __APPLE__
+   /* macOS ignores MSG_DONTWAIT in a send */
+   fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+#endif
    *socket = (struct proxy_socket){
       .fd = fd,
+      .timeout_ms = PROXY_SOCKET_TIMEOUT_MS,
    };
 }
 
@@ -80,6 +86,8 @@ proxy_socket_is_connected(const struct proxy_socket *socket)
 {
    struct pollfd poll_fd = {
       .fd = socket->fd,
+      /* macOS reports a hangup only when asked */
+      .events = POLLHUP,
    };
 
    while (true) {
@@ -103,127 +111,171 @@ proxy_socket_is_connected(const struct proxy_socket *socket)
    }
 }
 
-static const int *
-get_received_fds(const struct msghdr *msg, int *out_count)
+/* Until when a peer may keep a message waiting.  The clock stops while the
+ * machine sleeps. */
+static int64_t
+proxy_socket_now_ms(void)
 {
-   const struct cmsghdr *cmsg = CMSG_FIRSTHDR(msg);
-   if (unlikely(!cmsg || cmsg->cmsg_level != SOL_SOCKET ||
-                cmsg->cmsg_type != SCM_RIGHTS || cmsg->cmsg_len < CMSG_LEN(0))) {
-      *out_count = 0;
-      return NULL;
-   }
-
-   *out_count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-   return (const int *)CMSG_DATA(cmsg);
+#ifdef __APPLE__
+   const clockid_t clock = CLOCK_UPTIME_RAW;
+#else
+   const clockid_t clock = CLOCK_MONOTONIC;
+#endif
+   struct timespec ts;
+   clock_gettime(clock, &ts);
+   return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-#ifdef __APPLE__
-enum socket_state {
-   SOCKET_STATE_FIRST_MSG,
-   SOCKET_STATE_HEADER,
-   SOCKET_STATE_DATA,
-};
-#endif
-
 static bool
-proxy_socket_recvmsg(struct proxy_socket *socket, struct msghdr *msg)
+proxy_socket_wait(const struct proxy_socket *socket, short events, int64_t deadline)
 {
-#ifdef __APPLE__
-   enum socket_state state = SOCKET_STATE_FIRST_MSG;
-   struct render_context_socket_header hdr = {0};
-   ssize_t want = sizeof(hdr);
-   struct msghdr _msg = {
+   struct pollfd poll_fd = {
+      .fd = socket->fd,
+      .events = events,
+   };
+
+   while (true) {
+      const int64_t left = deadline - proxy_socket_now_ms();
+      const int ret = left > 0 ? poll(&poll_fd, 1, (int)left) : 0;
+      if (ret > 0)
+         return true;
+      if (!ret) {
+         proxy_log("the render server kept a message waiting for %d ms",
+                   socket->timeout_ms);
+         return false;
+      }
+      if (errno != EINTR && errno != EAGAIN) {
+         proxy_log("failed to poll socket: %s", strerror(errno));
+         return false;
+      }
+   }
+}
+
+ssize_t
+proxy_socket_recv(int fd,
+                  void *data,
+                  size_t size,
+                  int flags,
+                  int *fds,
+                  int max_fd_count,
+                  int *fd_count)
+{
+   /* The kernel installs every descriptor of a message, also those the buffer
+    * has no room for, so it has room for the most a message carries. */
+   union {
+      struct cmsghdr header;
+      char bytes[CMSG_SPACE(sizeof(int) * PROXY_SOCKET_MAX_RECEIVED_FD_COUNT)];
+   } control;
+   struct msghdr msg = {
       .msg_iov =
          &(struct iovec){
-            .iov_base = &hdr,
-            .iov_len = want,
+            .iov_base = data,
+            .iov_len = size,
          },
       .msg_iovlen = 1,
-      .msg_control = msg->msg_control,
-      .msg_controllen = msg->msg_controllen,
+      .msg_control = &control,
+      .msg_controllen = sizeof(control),
    };
-   socklen_t _msg_controllen;
 
-   assert(msg->msg_iovlen == 1);
+   ssize_t s = recvmsg(fd, &msg, flags | MSG_CMSG_CLOEXEC);
+   if (s < 0)
+      return s;
 
-   do {
-      const ssize_t s = recvmsg(socket->fd, &_msg, MSG_CMSG_CLOEXEC);
-      if (unlikely(s < 0)) {
+   for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg;
+        cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+      if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS)
+         continue;
+
+      const char *cur = (const char *)CMSG_DATA(cmsg);
+      const char *end = MIN2((const char *)cmsg + cmsg->cmsg_len,
+                             control.bytes + msg.msg_controllen);
+      for (; cur + sizeof(int) <= end; cur += sizeof(int)) {
+         int received_fd;
+         memcpy(&received_fd, cur, sizeof(int));
+         if (*fd_count < max_fd_count)
+            fds[*fd_count] = received_fd;
+         else
+            close(received_fd);
+         (*fd_count)++;
+      }
+   }
+
+   if (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
+      errno = EMSGSIZE;
+      s = -1;
+   }
+   return s;
+}
+
+/* Exactly size bytes, and no more descriptors than max_fd_count, or nothing. */
+static bool
+proxy_socket_receive_part(struct proxy_socket *socket,
+                          void *data,
+                          size_t size,
+                          int64_t deadline,
+                          int *fds,
+                          int max_fd_count,
+                          int *fd_count)
+{
+   char *cur = data;
+   while (size) {
+      if (!proxy_socket_wait(socket, POLLIN, deadline))
+         return false;
+
+      const ssize_t s = proxy_socket_recv(socket->fd, cur, size, MSG_DONTWAIT, fds,
+                                          max_fd_count, fd_count);
+      if (s < 0) {
          if (errno == EAGAIN || errno == EINTR)
             continue;
 
          proxy_log("failed to receive message: %s", strerror(errno));
          return false;
       }
-      if (unlikely(s == 0)) {
+      if (!s) {
          proxy_log("socket disconnected");
          return false;
       }
-
-      if (state == SOCKET_STATE_FIRST_MSG) {
-         _msg_controllen = _msg.msg_controllen;
-         state = SOCKET_STATE_HEADER;
-      } else {
-         /* retain the cmsg from first message */
-         assert(_msg.msg_controllen == 0);
-      }
-
-      if (unlikely(_msg.msg_flags & MSG_CTRUNC)) {
-         proxy_log("failed to receive message: truncated");
-
-         int fd_count;
-         const int *fds = get_received_fds(&_msg, &fd_count);
-         for (int i = 0; i < fd_count; i++)
-            close(fds[i]);
-
+      if (*fd_count > max_fd_count) {
+         proxy_log("failed to receive message: received %d fds, max %d", *fd_count,
+                   max_fd_count);
          return false;
       }
-
-      if (s <= want) {
-         _msg.msg_iov[0].iov_base = (char *)_msg.msg_iov[0].iov_base + s;
-         _msg.msg_iov[0].iov_len -= s;
-         want -= s;
-      }
-
-      if (!want && state == SOCKET_STATE_HEADER) {
-         want = ntohl(hdr.length);
-         _msg.msg_iov[0].iov_base = msg->msg_iov[0].iov_base;
-         _msg.msg_iov[0].iov_len = want;
-         state = SOCKET_STATE_DATA;
-      } else if (!want && state == SOCKET_STATE_DATA) {
-         msg->msg_controllen = _msg_controllen;
-         break;
-      }
-   } while (true);
-#else
-   do {
-      const ssize_t s = recvmsg(socket->fd, msg, MSG_CMSG_CLOEXEC);
-      if (unlikely(s < 0)) {
-         if (errno == EAGAIN || errno == EINTR)
-            continue;
-
-         proxy_log("failed to receive message: %s", strerror(errno));
+#ifndef __APPLE__
+      if ((size_t)s != size) {
+         proxy_log("failed to receive message: incomplete");
          return false;
       }
+#endif
+      cur += s;
+      size -= (size_t)s;
+   }
+   return true;
+}
 
-      assert(msg->msg_iovlen == 1);
-      if (unlikely((msg->msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
-                   msg->msg_iov[0].iov_len != (size_t)s)) {
-         proxy_log("failed to receive message: truncated or incomplete");
+static bool
+proxy_socket_receive_message(struct proxy_socket *socket,
+                             void *data,
+                             size_t size,
+                             int *fds,
+                             int max_fd_count,
+                             int *fd_count)
+{
+   const int64_t deadline = proxy_socket_now_ms() + socket->timeout_ms;
 
-         int fd_count;
-         const int *fds = get_received_fds(msg, &fd_count);
-         for (int i = 0; i < fd_count; i++)
-            close(fds[i]);
-
-         return false;
-      }
-
-      return true;
-   } while (true);
+#ifdef __APPLE__
+   struct render_context_socket_header hdr;
+   if (!proxy_socket_receive_part(socket, &hdr, sizeof(hdr), deadline, fds,
+                                  max_fd_count, fd_count))
+      return false;
+   if (ntohl(hdr.length) != size) {
+      proxy_log("failed to receive message: %u bytes where %zu are due",
+                ntohl(hdr.length), size);
+      return false;
+   }
 #endif
 
-   return true;
+   return proxy_socket_receive_part(socket, data, size, deadline, fds, max_fd_count,
+                                    fd_count);
 }
 
 static bool
@@ -235,52 +287,19 @@ proxy_socket_receive_reply_internal(struct proxy_socket *socket,
                                     int *out_fd_count)
 {
    assert(data && size);
-   struct msghdr msg = {
-      .msg_iov =
-         &(struct iovec){
-            .iov_base = data,
-            .iov_len = size,
-         },
-      .msg_iovlen = 1,
-   };
 
-   char cmsg_buf[CMSG_SPACE(sizeof(*fds) * PROXY_SOCKET_MAX_FD_COUNT)];
-   if (max_fd_count) {
-      assert(fds && max_fd_count <= PROXY_SOCKET_MAX_FD_COUNT);
-      msg.msg_control = cmsg_buf;
-      msg.msg_controllen = CMSG_SPACE(sizeof(*fds) * max_fd_count);
-
-      struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-      memset(cmsg, 0, sizeof(*cmsg));
+   int fd_count = 0;
+   if (!proxy_socket_receive_message(socket, data, size, fds, max_fd_count, &fd_count)) {
+      for (int i = 0; i < MIN2(fd_count, max_fd_count); i++)
+         close(fds[i]);
+      proxy_socket_shutdown(socket);
+      return false;
    }
 
-   if (!proxy_socket_recvmsg(socket, &msg))
-      goto fail_shutdown;
-
-   if (max_fd_count) {
-      int received_fd_count;
-      const int *received_fds = get_received_fds(&msg, &received_fd_count);
-      if (unlikely(received_fd_count > max_fd_count)) {
-         proxy_log("failed to receive message: received %d fds, max %d",
-                   received_fd_count, max_fd_count);
-         for (int i = 0; i < received_fd_count; i++)
-            close(received_fds[i]);
-
-         goto fail_shutdown;
-      }
-
-      if (received_fd_count)
-         memcpy(fds, received_fds, sizeof(*fds) * received_fd_count);
-      *out_fd_count = received_fd_count;
-   } else if (out_fd_count) {
-      *out_fd_count = 0;
-   }
+   if (out_fd_count)
+      *out_fd_count = fd_count;
 
    return true;
-
-fail_shutdown:
-   proxy_socket_shutdown(socket);
-   return false;
 }
 
 bool
@@ -301,67 +320,46 @@ proxy_socket_receive_reply_with_fds(struct proxy_socket *socket,
                                               out_fd_count);
 }
 
+/* The descriptors go with the first byte. */
 static bool
-proxy_socket_sendmsg(struct proxy_socket *socket, const struct msghdr *msg)
+proxy_socket_send_part(struct proxy_socket *socket,
+                       const void *data,
+                       size_t size,
+                       int64_t deadline,
+                       const int *fds,
+                       int fd_count)
 {
-#ifdef __APPLE__
-   enum socket_state state = SOCKET_STATE_FIRST_MSG;
-   struct render_context_socket_header hdr = {
-      .length = htonl(msg->msg_iov[0].iov_len),
+   assert(fd_count <= PROXY_SOCKET_MAX_FD_COUNT);
+
+   union {
+      struct cmsghdr header;
+      char bytes[CMSG_SPACE(sizeof(*fds) * PROXY_SOCKET_MAX_FD_COUNT)];
+   } control = { 0 };
+   struct iovec iov = {
+      .iov_base = (void *)data,
+      .iov_len = size,
    };
-   ssize_t want = sizeof(hdr);
-   struct msghdr _msg = {
-      .msg_iov =
-         &(struct iovec){
-            .iov_base = &hdr,
-            .iov_len = want,
-         },
+   struct msghdr msg = {
+      .msg_iov = &iov,
       .msg_iovlen = 1,
-      .msg_control = msg->msg_control,
-      .msg_controllen = msg->msg_controllen,
    };
+   if (fd_count) {
+      msg.msg_control = &control;
+      msg.msg_controllen = CMSG_SPACE(sizeof(*fds) * fd_count);
 
-   assert(msg->msg_iovlen == 1);
+      struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+      cmsg->cmsg_level = SOL_SOCKET;
+      cmsg->cmsg_type = SCM_RIGHTS;
+      cmsg->cmsg_len = CMSG_LEN(sizeof(*fds) * fd_count);
+      memcpy(CMSG_DATA(cmsg), fds, sizeof(*fds) * fd_count);
+   }
 
-   do {
-      const ssize_t s = sendmsg(socket->fd, &_msg, MSG_NOSIGNAL);
-      if (unlikely(s < 0)) {
-         if (errno == EAGAIN || errno == EINTR)
-            continue;
-
-         proxy_log("failed to send message: %s", strerror(errno));
+   while (iov.iov_len) {
+      if (!proxy_socket_wait(socket, POLLOUT, deadline))
          return false;
-      }
-      if (unlikely(s == 0)) {
-         proxy_log("failed to send message: socket disconnected");
-         return false;
-      }
 
-      if (state == SOCKET_STATE_FIRST_MSG) {
-         _msg.msg_controllen = 0;
-         _msg.msg_control = NULL;
-         state = SOCKET_STATE_HEADER;
-      }
-
-      if (s <= want) {
-         _msg.msg_iov[0].iov_base = (char *)_msg.msg_iov[0].iov_base + s;
-         _msg.msg_iov[0].iov_len -= s;
-         want -= s;
-      }
-
-      if (!want && state == SOCKET_STATE_HEADER) {
-         want = ntohl(hdr.length);
-         _msg.msg_iov[0].iov_base = msg->msg_iov[0].iov_base;
-         _msg.msg_iov[0].iov_len = want;
-         state = SOCKET_STATE_DATA;
-      } else if (!want && state == SOCKET_STATE_DATA) {
-         return true;
-      }
-   } while (true);
-#else
-   do {
-      const ssize_t s = sendmsg(socket->fd, msg, MSG_NOSIGNAL);
-      if (unlikely(s < 0)) {
+      const ssize_t s = sendmsg(socket->fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+      if (s < 0) {
          if (errno == EAGAIN || errno == EINTR)
             continue;
 
@@ -369,11 +367,12 @@ proxy_socket_sendmsg(struct proxy_socket *socket, const struct msghdr *msg)
          return false;
       }
 
-      /* no partial send since the socket type is SOCK_SEQPACKET */
-      assert(msg->msg_iovlen == 1 && msg->msg_iov[0].iov_len == (size_t)s);
-      return true;
-   } while (true);
-#endif
+      iov.iov_base = (char *)iov.iov_base + s;
+      iov.iov_len -= (size_t)s;
+      msg.msg_control = NULL;
+      msg.msg_controllen = 0;
+   }
+   return true;
 }
 
 static bool
@@ -384,29 +383,21 @@ proxy_socket_send_request_internal(struct proxy_socket *socket,
                                    int fd_count)
 {
    assert(data && size);
-   struct msghdr msg = {
-      .msg_iov =
-         &(struct iovec){
-            .iov_base = (void *)data,
-            .iov_len = size,
-         },
-      .msg_iovlen = 1,
-   };
+   const int64_t deadline = proxy_socket_now_ms() + socket->timeout_ms;
 
-   char cmsg_buf[CMSG_SPACE(sizeof(*fds) * PROXY_SOCKET_MAX_FD_COUNT)];
-   if (fd_count) {
-      assert(fds && fd_count <= PROXY_SOCKET_MAX_FD_COUNT);
-      msg.msg_control = cmsg_buf;
-      msg.msg_controllen = CMSG_SPACE(sizeof(*fds) * fd_count);
-
-      struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-      cmsg->cmsg_level = SOL_SOCKET;
-      cmsg->cmsg_type = SCM_RIGHTS;
-      cmsg->cmsg_len = CMSG_LEN(sizeof(*fds) * fd_count);
-      memcpy(CMSG_DATA(cmsg), fds, sizeof(*fds) * fd_count);
-   }
-
-   return proxy_socket_sendmsg(socket, &msg);
+#ifdef __APPLE__
+   const struct render_context_socket_header hdr = { .length = htonl(size) };
+   const bool ok =
+      proxy_socket_send_part(socket, &hdr, sizeof(hdr), deadline, fds, fd_count) &&
+      proxy_socket_send_part(socket, data, size, deadline, NULL, 0);
+#else
+   /* SOCK_SEQPACKET sends all of it or nothing */
+   const bool ok = proxy_socket_send_part(socket, data, size, deadline, fds, fd_count);
+#endif
+   /* the peer would take what comes next for the rest of this message */
+   if (!ok)
+      proxy_socket_shutdown(socket);
+   return ok;
 }
 
 bool
