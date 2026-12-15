@@ -283,6 +283,12 @@ static void
 vkr_dispatch_vkCreatePipelineCache(struct vn_dispatch_context *dispatch,
                                    struct vn_command_vkCreatePipelineCache *args)
 {
+   VkPipelineCacheCreateInfo *info = (VkPipelineCacheCreateInfo *)args->pCreateInfo;
+
+   /* Drivers trust it as their own serialized shaders, and may ignore it. */
+   info->initialDataSize = 0;
+   info->pInitialData = NULL;
+
    vkr_pipeline_cache_create_and_add(dispatch->data, args);
 }
 
