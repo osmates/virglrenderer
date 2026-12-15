@@ -237,20 +237,6 @@ npt_ring_store_virtqueue_seqno(struct npt_ring *ring, uint64_t seqno)
    mtx_unlock(&ring->mutex);
 }
 
-bool
-npt_ring_wait_virtqueue_seqno(struct npt_ring *ring, uint64_t seqno)
-{
-   bool ok = true;
-   mtx_lock(&ring->mutex);
-   while (ok && ring->started && !ring->context->cs_fatal_error &&
-          ring->virtqueue_seqno < seqno)
-      ok = cnd_wait(&ring->cond, &ring->mutex) == thrd_success;
-   const bool stopped = !ring->started || ring->context->cs_fatal_error;
-   mtx_unlock(&ring->mutex);
-
-   return ok && !stopped;
-}
-
 static uint64_t
 npt_ring_now(void)
 {
@@ -276,6 +262,21 @@ static void
 npt_ring_cond_wait_ns(struct npt_ring *ring, uint64_t ns)
 {
    npt_cnd_wait_rel_ns(&ring->cond, &ring->mutex, ns);
+}
+
+bool
+npt_ring_wait_virtqueue_seqno(struct npt_ring *ring, uint64_t seqno)
+{
+   const struct npt_ring *self = npt_ring_current();
+   mtx_lock(&ring->mutex);
+   while (ring->virtqueue_seqno < seqno && ring->started &&
+          !ring->context->cs_fatal_error && (!self || self->started))
+      npt_ring_cond_wait_ns(ring, 10ull * 1000 * 1000);
+   /* Giving up because the calling ring stops is no error of the guest's. */
+   const bool ok =
+      ring->virtqueue_seqno >= seqno || (self && !self->started);
+   mtx_unlock(&ring->mutex);
+   return ok;
 }
 
 /* Relax passes below this many yield; from it on they sleep. */
