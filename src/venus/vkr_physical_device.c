@@ -361,6 +361,11 @@ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_
             vkr_heap_memory_percent / 100;
       }
    }
+   if (vkr_memory_limit) {
+      VkPhysicalDeviceMemoryProperties *p = &physical_dev->memory_properties;
+      for (uint32_t i = 0; i < p->memoryHeapCount; i++)
+         p->memoryHeaps[i].size = MIN2(p->memoryHeaps[i].size, vkr_memory_limit);
+   }
 
    /* XXX When a VkMemoryType has VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, we
     * assume any VkDeviceMemory with the memory type can be made external and
@@ -988,6 +993,14 @@ vkr_dispatch_vkGetPhysicalDeviceMemoryProperties2(
       vn_replace_vkGetPhysicalDeviceMemoryProperties2_args_handle(args);
       vk->GetPhysicalDeviceMemoryProperties2(args->physicalDevice,
                                              args->pMemoryProperties);
+
+      VkPhysicalDeviceMemoryBudgetPropertiesEXT *budget =
+         vkr_find_struct(args->pMemoryProperties->pNext,
+                         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT);
+      if (budget && vkr_memory_limit) {
+         for (uint32_t i = 0; i < VK_MAX_MEMORY_HEAPS; i++)
+            budget->heapBudget[i] = MIN2(budget->heapBudget[i], vkr_memory_limit);
+      }
    }
 
    /* VkPhysicalDeviceMemoryProperties is invariant. Always return the cached

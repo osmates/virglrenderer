@@ -274,6 +274,7 @@ render_context_dispatch_init(struct render_context *ctx,
    if (shmem_ptr == MAP_FAILED)
       return false;
 
+   render_state_set_memory_limit(req->memory_limit);
    if (!render_state_create_context(ctx, req->flags, ctx->name_len, ctx->name)) {
       munmap(shmem_ptr, req->shmem_size);
       return false;
@@ -512,9 +513,11 @@ render_context_main(const struct render_context_args *args)
    assert(args->valid && args->ctx_id && args->ctx_fd >= 0);
 
 #if defined(__APPLE__) && defined(ENABLE_RENDER_SERVER_WORKER_PROCESS)
-   /* A context starts no program, and App Sandbox alone would let it. */
-   if (setrlimit(RLIMIT_NPROC, &(struct rlimit){ 0, 0 })) {
-      render_log("failed to forbid processes: %s", strerror(errno));
+   /* A context starts no program, and App Sandbox alone would let it. Nor does it
+    * lock pages of a file, which its footprint leaves out. */
+   if (setrlimit(RLIMIT_NPROC, &(struct rlimit){ 0, 0 }) ||
+       setrlimit(RLIMIT_MEMLOCK, &(struct rlimit){ 0, 0 })) {
+      render_log("failed to forbid processes and locked memory: %s", strerror(errno));
       close(args->ctx_fd);
       return false;
    }

@@ -231,6 +231,15 @@ render_state_init(uint32_t init_flags)
    return true;
 }
 
+void
+render_state_set_memory_limit(UNUSED uint64_t limit)
+{
+#ifdef ENABLE_VENUS
+   SCOPE_LOCK_RENDERER();
+   vkr_renderer_set_memory_limit(limit);
+#endif
+}
+
 bool
 render_state_create_context(struct render_context *ctx,
                             uint32_t flags,

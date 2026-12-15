@@ -223,7 +223,7 @@ peer_take_init(struct peer *peer)
    peer->shmem_fd = fds[0];
    peer->memory_fd = fds[1];
    peer->event_fd = fds[2];
-   return req.header.op == RENDER_CONTEXT_OP_INIT;
+   return req.header.op == RENDER_CONTEXT_OP_INIT && req.memory_limit == LIMIT;
 }
 
 static bool

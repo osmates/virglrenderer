@@ -142,6 +142,8 @@ struct render_context_op_init_request {
    struct render_context_op_header header;
    uint32_t flags; /* VIRGL_RENDERER_CONTEXT_FLAG_*/
    size_t shmem_size;
+   /* what all contexts may hold together, 0 for no limit */
+   uint64_t memory_limit;
    /* followed by 1 shmem fd, the memory socket fd if any, and optionally 1 eventfd */
 };
 

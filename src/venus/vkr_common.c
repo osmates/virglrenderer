@@ -237,6 +237,7 @@ static const struct debug_named_value vkr_debug_options[] = {
 
 uint32_t vkr_debug_flags;
 uint32_t vkr_heap_memory_percent;
+uint64_t vkr_memory_limit;
 bool vkr_shm_images;
 
 DEBUG_GET_ONCE_FLAGS_OPTION(vkr_debug_flags, "VKR_DEBUG", vkr_debug_options, 0)

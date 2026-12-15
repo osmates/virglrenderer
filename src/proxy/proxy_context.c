@@ -869,7 +869,7 @@ proxy_context_init(struct proxy_context *ctx, uint32_t ctx_flags)
       return false;
    }
 
-   const struct render_context_op_init_request req = {
+   struct render_context_op_init_request req = {
       .header.op = RENDER_CONTEXT_OP_INIT,
       .flags = ctx_flags,
       .shmem_size = ctx->shmem.size,
@@ -879,6 +879,7 @@ proxy_context_init(struct proxy_context *ctx, uint32_t ctx_flags)
    if (RENDER_CONTEXT_MEMORY_SOCKET) {
       if (!proxy_memory_init(&ctx->memory, &req_fds[req_fd_count]))
          return false;
+      req.memory_limit = proxy_memory_get_limit();
       req_fd_count++;
    }
    /* the render server only signals the eventfd; pass the write end */

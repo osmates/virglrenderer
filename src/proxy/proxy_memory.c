@@ -25,6 +25,12 @@ proxy_memory_set_limit(uint64_t limit)
    atomic_store(&proxy_memory_limit, limit);
 }
 
+uint64_t
+proxy_memory_get_limit(void)
+{
+   return atomic_load(&proxy_memory_limit);
+}
+
 void
 proxy_memory_count(uint64_t bytes)
 {

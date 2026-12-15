@@ -14,6 +14,10 @@ render_state_init(uint32_t init_flags);
 void
 render_state_fini(void);
 
+/* Before the first context; 0 is no limit. */
+void
+render_state_set_memory_limit(uint64_t limit);
+
 bool
 render_state_create_context(struct render_context *ctx,
                             uint32_t flags,

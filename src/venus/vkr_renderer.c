@@ -91,6 +91,12 @@ vkr_renderer_fini(void)
    vkr_state.cbs = NULL;
 }
 
+void
+vkr_renderer_set_memory_limit(uint64_t limit)
+{
+   vkr_memory_limit = limit;
+}
+
 static struct vkr_context *
 vkr_renderer_lookup_context(uint32_t ctx_id)
 {
