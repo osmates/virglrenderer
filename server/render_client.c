@@ -226,7 +226,7 @@ render_client_dispatch_create_context(struct render_client *client,
 
    ok = render_socket_send_reply_with_fds(&client->socket, &reply, sizeof(reply),
                                           &remote_fd, 1);
-   close(remote_fd);
+   client->sent_fd = remote_fd;
 
    return ok;
 }
@@ -278,6 +278,14 @@ static const struct render_client_dispatch_entry
 #undef RENDER_CLIENT_DISPATCH
    };
 
+static void
+render_client_close_sent_fd(struct render_client *client)
+{
+   if (client->sent_fd >= 0)
+      close(client->sent_fd);
+   client->sent_fd = -1;
+}
+
 bool
 render_client_dispatch(struct render_client *client)
 {
@@ -285,6 +293,8 @@ render_client_dispatch(struct render_client *client)
    size_t req_size;
    if (!render_socket_receive_request(&client->socket, &req, sizeof(req), &req_size))
       return false;
+
+   render_client_close_sent_fd(client);
 
    if (req.header.op >= RENDER_CLIENT_OP_COUNT) {
       render_log("invalid client op %d", req.header.op);
@@ -315,6 +325,7 @@ render_client_destroy(struct render_client *client)
       render_client_clear_records(client);
    }
 
+   render_client_close_sent_fd(client);
    render_socket_fini(&client->socket);
    free(client);
 }
@@ -328,6 +339,7 @@ render_client_create(struct render_server *srv, int client_fd)
       return NULL;
 
    client->server = srv;
+   client->sent_fd = -1;
    render_socket_init(&client->socket, client_fd);
 
    list_inithead(&client->context_records);

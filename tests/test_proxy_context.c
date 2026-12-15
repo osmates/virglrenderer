@@ -186,7 +186,7 @@ proxy_of(const struct peer *peer)
 }
 
 static bool
-peer_start(struct peer *peer)
+peer_make(struct peer *peer)
 {
    static uint32_t next_id = 1;
    peer->base = proxy_context_create(next_id++, VIRTGPU_DRM_CAPSET_NEPTUNE, 4, "test");
@@ -194,26 +194,37 @@ peer_start(struct peer *peer)
       return false;
    peer->base->fence_retire = fence_retire;
    peer->fd = made_context_fd;
+   return true;
+}
 
-   char control[CMSG_SPACE(sizeof(int) * 3)];
+/* A request of the proxy's with the descriptors due. */
+static bool
+take_request(const struct peer *peer, void *req, size_t size, int *fds, int fd_count)
+{
    uint32_t length;
-   struct msghdr msg = {
-      .msg_iov = &(struct iovec){ .iov_base = &length, .iov_len = sizeof(length) },
-      .msg_iovlen = 1,
-      .msg_control = control,
-      .msg_controllen = sizeof(control),
-   };
-   if (recvmsg(peer->fd, &msg, MSG_WAITALL) != sizeof(length))
-      return false;
+   int count = 0;
+   return proxy_socket_recv(peer->fd, &length, sizeof(length), MSG_WAITALL, fds, fd_count,
+                            &count) == sizeof(length) &&
+          count == fd_count && ntohl(length) == size && read_full(peer->fd, req, size);
+}
+
+static bool
+peer_take_init(struct peer *peer)
+{
+   struct render_context_op_init_request req;
    int fds[3];
-   memcpy(fds, CMSG_DATA(CMSG_FIRSTHDR(&msg)), sizeof(fds));
+   if (!take_request(peer, &req, sizeof(req), fds, 3))
+      return false;
    peer->shmem_fd = fds[0];
    peer->memory_fd = fds[1];
    peer->event_fd = fds[2];
+   return req.header.op == RENDER_CONTEXT_OP_INIT;
+}
 
-   struct render_context_op_init_request req;
-   return ntohl(length) == sizeof(req) && read_full(peer->fd, &req, sizeof(req)) &&
-          req.header.op == RENDER_CONTEXT_OP_INIT;
+static bool
+peer_start(struct peer *peer)
+{
+   return peer_make(peer) && peer_take_init(peer);
 }
 
 static void
@@ -289,6 +300,67 @@ test_memory_is_shared(void)
    EXPECT(proxy_memory_get_held() == 0);
    close(fd);
    peer_stop(&peer);
+   return 1;
+}
+
+/* macOS empties what it takes for unreachable sockets as any Unix socket closes. */
+static void
+collect_sockets(void)
+{
+   int fds[2];
+   socketpair(AF_UNIX, SOCK_STREAM, 0, fds);
+   close(fds[0]);
+   close(fds[1]);
+   usleep(50000);
+}
+
+static int
+test_sockets_in_flight_arrive_whole(void)
+{
+   struct peer peer;
+   EXPECT(peer_make(&peer));
+   collect_sockets();
+   EXPECT(peer_take_init(&peer));
+   const int fd = allocate(&peer, MB);
+   EXPECT(fd >= 0);
+   close(fd);
+
+   struct proxy_context *ctx = proxy_of(&peer);
+   const uint32_t event_ring = PROXY_CONTEXT_TIMELINE_COUNT / 2;
+   EXPECT(!peer.base->submit_fence(peer.base, 0, event_ring, 0));
+   collect_sockets();
+   struct render_context_op_attach_fence_socket_request attach;
+   int fence_fd;
+   EXPECT(take_request(&peer, &attach, sizeof(attach), &fence_fd, 1));
+   struct render_context_op_submit_fence_request fence;
+   EXPECT(read_full(fence_fd, &fence, sizeof(fence)) && fence.ring_index == event_ring);
+
+   EXPECT(write(fence_fd, "", 1) == 1);
+   EXPECT(!peer.base->submit_fence(peer.base, 0, event_ring, 1));
+   EXPECT(read_full(fence_fd, &fence, sizeof(fence)) && fence.seqno == 2);
+   close(fence_fd);
+   EXPECT(!peer.base->submit_fence(peer.base, 0, event_ring, 2));
+   EXPECT(ctx->fence_socket.fd < 0 && ctx->fence_context_fd < 0);
+   EXPECT(take_request(&peer, &fence, sizeof(fence), NULL, 0) && fence.seqno == 3);
+   peer_stop(&peer);
+   return 1;
+}
+
+/* A context that ends before it took its fence socket leaves no fence waiting there. */
+static int
+test_fences_of_a_gone_context_fail(void)
+{
+   struct peer peer;
+   EXPECT(peer_start(&peer));
+   const uint32_t event_ring = PROXY_CONTEXT_TIMELINE_COUNT / 2;
+   retired_fences = 0;
+   EXPECT(!peer.base->submit_fence(peer.base, 0, event_ring, 0));
+   peer_close(&peer);
+   for (int i = 0; i < 200 && !retired_fences; i++)
+      usleep(10000);
+   EXPECT(retired_fences == 1);
+   EXPECT(peer.base->submit_fence(peer.base, 0, event_ring, 1));
+   peer.base->destroy(peer.base);
    return 1;
 }
 
@@ -787,6 +859,8 @@ main(void)
    proxy_memory_set_limit(LIMIT);
 
    RUN_TEST(test_memory_is_shared);
+   RUN_TEST(test_sockets_in_flight_arrive_whole);
+   RUN_TEST(test_fences_of_a_gone_context_fail);
    RUN_TEST(test_memory_sizes_are_bounded);
    RUN_TEST(test_bad_memory_requests_end_the_channel);
    RUN_TEST(test_unread_memory_holds_up_no_one);

@@ -121,6 +121,11 @@ proxy_memory_serve(struct proxy_memory *mem)
    if (!proxy_memory_receive(mem, &req))
       return false;
 
+   if (mem->context_fd >= 0) {
+      close(mem->context_fd);
+      mem->context_fd = -1;
+   }
+
    /* the kernel rounds an object up to whole pages */
    const uint64_t page_size = getpagesize();
    const bool fits = req.size && req.size <= UINT64_MAX - page_size;
@@ -181,6 +186,7 @@ proxy_memory_init(struct proxy_memory *mem, int *out_context_fd)
       fcntl(fds[i], F_SETFD, FD_CLOEXEC);
 
    mem->fd = fds[0];
+   mem->context_fd = fds[1];
    mem->held = 0;
    if (thrd_create(&mem->thread, proxy_memory_thread, mem) != thrd_success) {
       proxy_log("failed to create a memory thread");
@@ -204,5 +210,7 @@ proxy_memory_fini(struct proxy_memory *mem)
    thrd_join(mem->thread, NULL);
    close(mem->fd);
    mem->fd = -1;
+   if (mem->context_fd >= 0)
+      close(mem->context_fd);
    proxy_memory_give_back(mem, mem->held);
 }

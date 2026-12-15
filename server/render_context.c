@@ -73,6 +73,7 @@ render_context_fence_thread(void *arg)
    struct render_context *ctx = arg;
 
    u_thread_setname("virgl-fence");
+   send(ctx->fence_socket_fd, "", 1, MSG_NOSIGNAL);
 
    for (;;) {
       struct render_context_op_submit_fence_request req;

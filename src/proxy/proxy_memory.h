@@ -14,12 +14,15 @@
  * context that stops reading holds up nothing but its own requests. */
 struct proxy_memory {
    int fd;
+   /* The context's end, until its first request shows that it took it: macOS
+    * empties a socket that nothing but a message in flight holds. */
+   int context_fd;
    thrd_t thread;
    /* what the context was given and has not given back */
    uint64_t held;
 };
 
-/* On success *out_context_fd is the context's end, which the caller owns. */
+/* On success *out_context_fd is the context's end, which stays mem's. */
 bool
 proxy_memory_init(struct proxy_memory *mem, int *out_context_fd);
 

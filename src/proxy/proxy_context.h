@@ -42,6 +42,8 @@ struct proxy_context {
     * fences then take the synchronous main-socket path).  Written only
     * from the submit_fence caller thread. */
    struct proxy_socket fence_socket;
+   /* the context's end, until it says that it took it */
+   int fence_context_fd;
 
    /* this tracks resources early attached in get_blob */
    struct hash_table *resource_table;

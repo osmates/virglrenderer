@@ -14,6 +14,10 @@ struct render_client {
 
    uint32_t init_flags;
 
+   /* The last context's socket sent to the client, until its next request:
+    * macOS empties a socket that nothing but a message in flight holds. */
+   int sent_fd;
+
    struct list_head context_records;
 };
 

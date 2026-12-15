@@ -242,6 +242,10 @@ struct render_context_op_submit_fence_request {
  * timeline range): the host pairs them with ARM commands and explicitly
  * parks whichever side arrives first.  Low rings retire in dispatch order
  * ("everything before me was consumed") and must stay on the main socket.
+ *
+ * The context writes one byte to the socket once it has it.  Until then the
+ * sender keeps its copy of the fd: macOS empties a socket that nothing but a
+ * message in flight holds, whenever any Unix socket of the system closes.
  */
 struct render_context_op_attach_fence_socket_request {
    struct render_context_op_header header;
