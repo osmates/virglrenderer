@@ -9,7 +9,6 @@
 
 #include "config.h"
 
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -156,12 +155,16 @@ fake_add_ref(void *self)
    return atomic_fetch_add(&((struct fake *)self)->refs, 1) + 1;
 }
 
+static atomic_int entered, open_gate, left, freed;
+
 static uint32_t NPT_STDMETHODCALLTYPE
 fake_release(void *self)
 {
    const int refs = atomic_fetch_sub(&((struct fake *)self)->refs, 1) - 1;
-   if (!refs)
+   if (!refs) {
       free(self);
+      atomic_store(&freed, 1);
+   }
    return refs;
 }
 
@@ -204,8 +207,6 @@ static void *const fence_vtbl[] = {
    [NPT_VTBL_ID3D11Fence_GetCompletedValue] =
       (void *)fake_get_completed_value,
 };
-
-static atomic_int entered, open_gate, left;
 
 static struct fake *
 new_fake(void *const *vtbl, bool held)
@@ -409,42 +410,84 @@ test_feedback_poll_outlives_its_slot(void)
    return 1;
 }
 
-static void *
-destroy_data(void *ctx)
+static int
+test_object_released_under_a_call(void)
 {
-   npt_context_destroy_resource(ctx, DATA_SHM_ID);
-   return NULL;
+   struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+   EXPECT(ctx && make_ring(ctx, TARGET) && make_ring(ctx, TARGET + 1));
+   for (int cached = 0; cached < 2; cached++) {
+      struct fake *held = new_fake(context_vtbl, true);
+      const struct npt_command_header flush = {
+         .cmd_type = FLUSH, .object_id = 20, .cmd_size = sizeof(flush),
+      };
+      npt_context_register_object(ctx, 20, held,
+                                  NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+      if (cached) {
+         atomic_store(&open_gate, 1);
+         send(ctx, TARGET, &flush, sizeof(flush));
+         EXPECT(wait_for(&left));
+         usleep(1000);
+         atomic_store(&entered, 0);
+         atomic_store(&open_gate, 0);
+         atomic_store(&left, 0);
+      }
+      send(ctx, TARGET, &flush, sizeof(flush));
+      EXPECT(wait_for(&entered));
+
+      SEND(ctx, TARGET + 1, struct npt_cmd_com_release, 20,
+           .header.cmd_type = TRANSPORT(COM, RELEASE));
+      struct npt_ring *peer = npt_ring_find_by_id(ctx, TARGET + 1);
+      for (int i = 0; i < 5000 &&
+           npt_ring_load_head(peer) != npt_ring_load_tail(peer); i++)
+         usleep(100);
+      EXPECT(!npt_context_lookup_object(ctx, NULL, 20,
+                                        NPT_OBJECT_TYPE_IUNKNOWN));
+
+      atomic_store(&freed, 0);
+      atomic_store(&open_gate, 1);
+      EXPECT(wait_for(&left));
+      EXPECT(wait_for(&freed));
+   }
+   npt_context_destroy(ctx);
+   return 1;
 }
 
 static int
 test_reply_stream_set_while_its_memory_goes(void)
 {
-   for (int round = 0; round < 4 * ROUNDS; round++) {
-      struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
-      EXPECT(ctx && make_ring(ctx, TARGET) && make_shm(ctx, DATA_SHM_ID));
-      npt_context_register_object(ctx, 20, new_fake(context_vtbl, false),
-                                  NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
-      struct npt_ring *ring = npt_ring_find_by_id(ctx, TARGET);
+   struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+   EXPECT(ctx && make_ring(ctx, TARGET) && make_shm(ctx, DATA_SHM_ID));
+   npt_context_register_object(ctx, 20, new_fake(context_vtbl, false),
+                               NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+   struct npt_ring *ring = npt_ring_find_by_id(ctx, TARGET);
 
-      /* Stops the ring between its lookup and its use of the resource. */
-      mtx_lock(&ring->encoder.mutex);
-      SEND(ctx, TARGET, struct npt_cmd_set_reply_stream, 0,
-           .header.cmd_type = TRANSPORT(CORE, SET_REPLY_STREAM),
-           .res_id = DATA_SHM_ID, .size = RING_SHM);
-      usleep(1000);
-      pthread_t thread;
-      EXPECT(!pthread_create(&thread, NULL, destroy_data, ctx));
-      usleep(1000);
-      mtx_unlock(&ring->encoder.mutex);
-      pthread_join(thread, NULL);
+   /* The ring has looked the resource up and not yet made it its stream
+    * when the destroy looks for streams on it. */
+   mtx_lock(&ring->encoder.mutex);
+   SEND(ctx, TARGET, struct npt_cmd_set_reply_stream, 0,
+        .header.cmd_type = TRANSPORT(CORE, SET_REPLY_STREAM),
+        .res_id = DATA_SHM_ID, .size = RING_SHM);
+   usleep(20000);
+   mtx_lock(&ctx->ring_mutex);
+   list_del(&ring->head);
+   mtx_unlock(&ctx->ring_mutex);
+   npt_context_destroy_resource(ctx, DATA_SHM_ID);
+   mtx_lock(&ctx->ring_mutex);
+   list_addtail(&ring->head, &ctx->rings);
+   mtx_unlock(&ctx->ring_mutex);
+   mtx_unlock(&ring->encoder.mutex);
 
-      SEND(ctx, TARGET, struct npt_cmd_com_query_interface, 20,
-           .header.cmd_type = TRANSPORT(COM, QUERY_INTERFACE),
-           .header.cmd_flags = NPT_CMD_FLAG_REPLY,
-           .iid = NPT_IID_ID3D11DeviceContext, .guest_id = 21);
-      usleep(1000);
-      npt_context_destroy(ctx);
-   }
+   SEND(ctx, TARGET, struct npt_cmd_com_query_interface, 20,
+        .header.cmd_type = TRANSPORT(COM, QUERY_INTERFACE),
+        .header.cmd_flags = NPT_CMD_FLAG_REPLY,
+        .iid = NPT_IID_ID3D11DeviceContext, .guest_id = 21);
+   for (int i = 0; i < 10000 &&
+        npt_ring_load_head(ring) != npt_ring_load_tail(ring); i++)
+      usleep(100);
+   EXPECT(npt_ring_load_head(ring) == npt_ring_load_tail(ring));
+   EXPECT(!ctx->cs_fatal_error);
+
+   npt_context_destroy(ctx);
    return 1;
 }
 
@@ -465,6 +508,7 @@ main(void)
    RUN_TEST(test_command_stream_outlives_its_memory);
    RUN_TEST(test_feedback_poll_outlives_its_slot);
    RUN_TEST(test_reply_stream_set_while_its_memory_goes);
+   RUN_TEST(test_object_released_under_a_call);
    printf("%d/%d passed\n", tests_run - tests_failed, tests_run);
    return tests_failed ? 1 : 0;
 }
