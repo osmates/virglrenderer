@@ -12,6 +12,7 @@
 #include "vkr_descriptor_set.h"
 #include "vkr_device_memory.h"
 #include "vkr_physical_device.h"
+#include "vkr_pipeline.h"
 #include "vkr_queue.h"
 
 static VkResult
@@ -334,6 +335,12 @@ vkr_device_object_destroy(struct vkr_context *ctx,
    switch (obj->type) {
    case VK_OBJECT_TYPE_DEVICE_MEMORY:
       vkr_device_memory_release((struct vkr_device_memory *)obj);
+      break;
+   case VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT:
+      vkr_descriptor_layout_unref(((struct vkr_descriptor_set_layout *)obj)->layout);
+      break;
+   case VK_OBJECT_TYPE_PIPELINE_LAYOUT:
+      vkr_pipeline_layout_release((struct vkr_pipeline_layout *)obj);
       break;
    case VK_OBJECT_TYPE_DESCRIPTOR_POOL:
       /* Destroying VkDescriptorPool frees all VkDescriptorSet allocated inside. */
