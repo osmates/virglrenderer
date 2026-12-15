@@ -163,42 +163,50 @@ npt_d3d12_subresource_shape(void *resource, uint32_t subresource,
    }
 }
 
-static uint32_t
-npt_clamp_span(uint32_t lo, uint32_t hi, uint64_t size)
+/* The texel extent a box may cover: a buffer's bytes, or the mip rounded
+ * up to whole blocks, as D3D lets a box run to a small mip's last block. */
+static void
+npt_update_box_limit(const struct npt_subresource_shape *shape,
+                     const struct npt_block_layout *l, D3D11_BOX *limit)
 {
-   if (hi > size)
-      hi = (uint32_t)size;
-   return hi > lo ? hi - lo : 0;
+   const uint64_t w = shape->buffer ? shape->width
+                                    : (shape->width + l->width - 1) /
+                                         l->width * l->width;
+   const uint64_t h = shape->buffer ? 1
+                                    : ((uint64_t)shape->height + l->height -
+                                       1) / l->height * l->height;
+   *limit = (D3D11_BOX){
+      .right = w > UINT32_MAX ? UINT32_MAX : (UINT)w,
+      .bottom = h > UINT32_MAX ? UINT32_MAX : (UINT)h,
+      .back = shape->buffer ? 1 : shape->depth,
+   };
 }
 
 /* How far past the payload's start the backend reads for this update, or
- * false when it cannot be bounded. */
+ * false when it cannot be bounded or the box leaves the subresource. */
 static bool
 npt_update_read_extent(const struct npt_subresource_shape *shape, bool d3d11,
                        uint32_t row_pitch, uint32_t depth_pitch,
                        const D3D11_BOX *box, uint64_t *out)
 {
-   if (shape->buffer) {
-      *out = box ? box->right - box->left : shape->width;
-      return true;
-   }
-   struct npt_block_layout l;
-   if (!npt_dxgi_block_layout(shape->format, &l))
+   struct npt_block_layout l = { 1, 1, 1 };
+   if (!shape->buffer && !npt_dxgi_block_layout(shape->format, &l))
       return false;
    /* DXMT's D3D11 upload takes these two at four bytes a texel. */
    if (d3d11 && (shape->format == 68 || shape->format == 69))
       l = (struct npt_block_layout){ 4, 1, 1 };
-   /* A box may run to the block-aligned size of a small mip. */
-   const uint64_t w = (shape->width + l.width - 1) / l.width * l.width;
-   const uint64_t h = ((uint64_t)shape->height + l.height - 1) / l.height *
-                      l.height;
-   const uint32_t bw = box ? npt_clamp_span(box->left, box->right, w)
-                           : (uint32_t)w;
-   const uint32_t bh = box ? npt_clamp_span(box->top, box->bottom, h)
-                           : (uint32_t)h;
-   const uint32_t bd = box ? npt_clamp_span(box->front, box->back,
-                                            shape->depth)
-                           : shape->depth;
+   D3D11_BOX limit;
+   npt_update_box_limit(shape, &l, &limit);
+   if (box && (box->right > limit.right || box->bottom > limit.bottom ||
+               box->back > limit.back))
+      return false;
+   if (shape->buffer) {
+      *out = box ? box->right - box->left : shape->width;
+      return true;
+   }
+   const uint32_t bw = box ? box->right - box->left : limit.right;
+   const uint32_t bh = box ? box->bottom - box->top : limit.bottom;
+   const uint32_t bd = box ? box->back - box->front : limit.back;
    *out = npt_region_read_extent(&l, bw, bh, bd, row_pitch,
                                  shape->depth > 1 ? depth_pitch : 0);
    return true;
@@ -243,9 +251,11 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
                              has_box ? &box : NULL, &extent);
    if (!known || extent > byte_size) {
       if (npt_resource_log_refusal())
-         npt_log("resource_update: resource 0x%" PRIx64 " sub %u reads %"
-                 PRIu64 " bytes from a %u-byte payload (pitch %u/%u), "
-                 "ignored", resource_id, subresource, extent, byte_size,
+         npt_log("resource_update: resource 0x%" PRIx64 " sub %u: box "
+                 "[%u,%u)x[%u,%u)x[%u,%u) outside it, or %" PRIu64
+                 " bytes read from a %u-byte payload (pitch %u/%u), ignored",
+                 resource_id, subresource, box_left, box_right, box_top,
+                 box_bottom, box_front, box_back, extent, byte_size,
                  row_pitch, depth_pitch);
       return;
    }

@@ -450,6 +450,67 @@ test_update_d3d11_buffer_box(void)
    return 1;
 }
 
+/* A box past the subresource is refused whatever the payload, and one that
+ * ends on its edge, or on a small BC mip's last block, still runs. */
+static int
+test_update_box_outside_subresource(void)
+{
+   struct npt_context *ctx = make_context();
+   EXPECT(ctx);
+   struct fake *dc = fake_new(ctx11_vtbl, 0);
+   struct fake *tex = texture11(64, 64, 28, 0);
+   struct fake *bc = texture11(2, 2, 71, 0);
+   struct fake *buf = fake_new(buffer11_vtbl, 0);
+   struct fake *tex12 = texture12(64, 64, 28);
+   buf->dim11 = D3D11_RESOURCE_DIMENSION_BUFFER;
+   buf->buffer11.ByteWidth = 1024;
+   npt_context_register_object(ctx, 20, dc, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+   npt_context_register_object(ctx, 21, tex, NPT_OBJECT_TYPE_ID3D11TEXTURE2D);
+   npt_context_register_object(ctx, 22, buf, NPT_OBJECT_TYPE_ID3D11BUFFER);
+   npt_context_register_object(ctx, 23, bc, NPT_OBJECT_TYPE_ID3D11TEXTURE2D);
+   npt_context_register_object(ctx, 10, tex12, NPT_OBJECT_TYPE_ID3D12RESOURCE);
+
+   static const D3D11_BOX tex_boxes[] = {
+      { 60, 0, 0, 65, 1, 1 },
+      { 0, 63, 0, 4, 65, 1 },
+      { 0, 0, 0, 4, 1, 2 },
+      { 0, 0, 1, 4, 1, 2 },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(tex_boxes); i++) {
+      update(ctx, 20, 21, 4096, SHM_SIZE, &tex_boxes[i]);
+      update(ctx, 0, 10, 4096, SHM_SIZE, &tex_boxes[i]);
+   }
+   EXPECT(tex->writes == 0);
+   EXPECT(tex12->writes == 0);
+   const D3D11_BOX edge = { 60, 60, 0, 64, 64, 1 };
+   update(ctx, 20, 21, 4096, SHM_SIZE, &edge);
+   update(ctx, 0, 10, 4096, SHM_SIZE, &edge);
+   EXPECT(tex->writes == 1);
+   EXPECT(tex12->writes == 1);
+
+   const D3D11_BOX past_block = { 0, 0, 0, 8, 4, 1 };
+   update(ctx, 20, 23, 16, SHM_SIZE, &past_block);
+   EXPECT(bc->writes == 0);
+   const D3D11_BOX last_block = { 0, 0, 0, 4, 4, 1 };
+   update(ctx, 20, 23, 8, SHM_SIZE, &last_block);
+   EXPECT(bc->writes == 1);
+
+   const D3D11_BOX past_end = { 1000, 0, 0, 1025, 1, 1 };
+   update(ctx, 20, 22, 0, SHM_SIZE, &past_end);
+   EXPECT(buf->writes == 0);
+   const D3D11_BOX to_end = { 1000, 0, 0, 1024, 1, 1 };
+   update(ctx, 20, 22, 0, SHM_SIZE, &to_end);
+   EXPECT(buf->writes == 1);
+
+   npt_context_destroy(ctx);
+   fake_free(tex);
+   fake_free(bc);
+   fake_free(buf);
+   fake_free(tex12);
+   fake_free(dc);
+   return 1;
+}
+
 static int
 test_map_d3d12_buffer_bounded_by_width(void)
 {
@@ -555,6 +616,7 @@ main(void)
    RUN_TEST(test_update_d3d11_payload_covers_box);
    RUN_TEST(test_update_d3d11_bc_mip_box);
    RUN_TEST(test_update_d3d11_buffer_box);
+   RUN_TEST(test_update_box_outside_subresource);
    RUN_TEST(test_map_d3d12_buffer_bounded_by_width);
    RUN_TEST(test_map_d3d12_texture_refused);
    RUN_TEST(test_map_d3d11_texture_bounded_by_pitches);
