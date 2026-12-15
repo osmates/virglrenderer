@@ -34,6 +34,7 @@ virgl_sources = [
    'virgl_fence.c',
    'virgl_iov.c',
    'virgl_resource.c',
+   'virgl_shm.c',
    'virgl_util.c',
 ]
 
@@ -203,6 +204,7 @@ proxy_sources = [
    'proxy/proxy_client.c',
    'proxy/proxy_common.c',
    'proxy/proxy_context.c',
+   'proxy/proxy_memory.c',
    'proxy/proxy_renderer.c',
    'proxy/proxy_server.c',
    'proxy/proxy_socket.c',

@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "util/u_thread.h"
+#include "virgl_shm.h"
 #include "virgl_util.h"
 
 #include "render_state.h"
@@ -258,13 +259,14 @@ render_context_dispatch_init(struct render_context *ctx,
                              const int *fds,
                              int fd_count)
 {
-   if (fd_count != 1 && fd_count != 2)
+   const int eventfd_index = 1 + RENDER_CONTEXT_MEMORY_SOCKET;
+   if (fd_count != eventfd_index && fd_count != eventfd_index + 1)
       return false;
 
    const struct render_context_op_init_request *req = &request->init;
    const int timeline_count = req->shmem_size / sizeof(*ctx->shmem_timelines);
    const int shmem_fd = fds[0];
-   const int fence_eventfd = fd_count == 2 ? fds[1] : -1;
+   const int fence_eventfd = fd_count > eventfd_index ? fds[eventfd_index] : -1;
 
    void *shmem_ptr = mmap(NULL, req->shmem_size, PROT_WRITE, MAP_SHARED, shmem_fd, 0);
    if (shmem_ptr == MAP_FAILED)
@@ -286,6 +288,10 @@ render_context_dispatch_init(struct render_context *ctx,
    ctx->timeline_count = timeline_count;
 
    ctx->fence_eventfd = fence_eventfd;
+
+#if RENDER_CONTEXT_MEMORY_SOCKET
+   virgl_shm_init_channel(fds[1]);
+#endif
 
    return true;
 }
@@ -316,7 +322,7 @@ static const struct render_context_dispatch_entry
                 .max_fd_count = (max_fd),                                                \
                 .dispatch = render_context_dispatch_##name }
       RENDER_CONTEXT_DISPATCH(NOP, nop, 0),
-      RENDER_CONTEXT_DISPATCH(INIT, init, 2),
+      RENDER_CONTEXT_DISPATCH(INIT, init, 3),
       RENDER_CONTEXT_DISPATCH(CREATE_RESOURCE, create_resource, 0),
       RENDER_CONTEXT_DISPATCH(IMPORT_RESOURCE, import_resource, 1),
       RENDER_CONTEXT_DISPATCH(DESTROY_RESOURCE, destroy_resource, 0),
@@ -393,6 +399,10 @@ render_context_fini(struct render_context *ctx)
 
    /* destroy the context first to join its sync threads and ring threads */
    render_state_destroy_context(ctx->ctx_id);
+
+#if RENDER_CONTEXT_MEMORY_SOCKET
+   virgl_shm_fini_channel();
+#endif
 
    if (ctx->shmem_ptr)
       munmap(ctx->shmem_ptr, ctx->shmem_size);

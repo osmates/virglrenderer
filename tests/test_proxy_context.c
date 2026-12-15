@@ -1,0 +1,740 @@
+/*
+ * Copyright 2026 Ngo Quoc Dat
+ * SPDX-License-Identifier: MIT
+ *
+ * The proxy against a context that sends whatever it likes: sizes, types,
+ * descriptors, too much, too little or nothing.  The test plays the render
+ * server and each context, and the proxy must answer or cut the context
+ * off, keep no descriptor it was not due, and never wait for good.
+ */
+
+#include "config.h"
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "proxy/proxy_client.h"
+#include "proxy/proxy_context.h"
+#include "proxy/proxy_memory.h"
+#include "server/render_protocol.h"
+#include "util/anon_file.h"
+#include "virtgpu_drm.h"
+
+static int tests_run = 0;
+static int tests_failed = 0;
+
+#define RUN_TEST(fn)                                     \
+   do {                                                  \
+      tests_run++;                                       \
+      printf("  %-50s ", #fn);                           \
+      fflush(stdout);                                    \
+      if (fn()) {                                        \
+         printf("PASS\n");                               \
+      } else {                                           \
+         printf("FAIL\n");                               \
+         tests_failed++;                                 \
+      }                                                  \
+   } while (0)
+
+#define EXPECT(cond)                                     \
+   do {                                                  \
+      if (!(cond)) {                                     \
+         fprintf(stderr, "    EXPECT failed: %s:%d: %s\n", \
+                 __FILE__, __LINE__, #cond);             \
+         return 0;                                       \
+      }                                                  \
+   } while (0)
+
+#if RENDER_CONTEXT_MEMORY_SOCKET
+
+#define MB (1024ull * 1024)
+#define LIMIT (64 * MB)
+#define SHORT_TIMEOUT_MS 200
+
+struct peer {
+   struct virgl_context *base;
+   int fd;
+   int shmem_fd;
+   int memory_fd;
+   int event_fd;
+};
+
+static int server_fds[2] = { -1, -1 };
+static int made_context_fd = -1;
+static atomic_bool server_silent;
+static atomic_int retired_fences;
+
+static int64_t
+now_ms(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int
+open_fd_count(void)
+{
+   int count = 0;
+   for (int fd = 0; fd < 1024; fd++)
+      count += fcntl(fd, F_GETFD) >= 0;
+   return count;
+}
+
+static bool
+read_full(int fd, void *data, size_t size)
+{
+   char *cur = data;
+   while (size) {
+      const ssize_t s = read(fd, cur, size);
+      if (s <= 0)
+         return false;
+      cur += s;
+      size -= (size_t)s;
+   }
+   return true;
+}
+
+/* A message's first bytes with descriptors. */
+static bool
+send_with_fds(int socket, const void *data, size_t size, const int *fds, int fd_count)
+{
+   union {
+      struct cmsghdr header;
+      char bytes[CMSG_SPACE(sizeof(int) * PROXY_SOCKET_MAX_RECEIVED_FD_COUNT)];
+   } control = { 0 };
+   struct msghdr msg = {
+      .msg_iov = &(struct iovec){ .iov_base = (void *)data, .iov_len = size },
+      .msg_iovlen = 1,
+   };
+   if (fd_count) {
+      msg.msg_control = &control;
+      msg.msg_controllen = CMSG_SPACE(sizeof(int) * fd_count);
+      struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+      cmsg->cmsg_level = SOL_SOCKET;
+      cmsg->cmsg_type = SCM_RIGHTS;
+      cmsg->cmsg_len = CMSG_LEN(sizeof(int) * fd_count);
+      memcpy(CMSG_DATA(cmsg), fds, sizeof(int) * fd_count);
+   }
+   return sendmsg(socket, &msg, 0) == (ssize_t)size;
+}
+
+/* A framed message that claims to be claimed bytes long. */
+static bool
+send_framed(int socket,
+            const void *data,
+            size_t size,
+            uint32_t claimed,
+            const int *fds,
+            int fd_count)
+{
+   const uint32_t header = htonl(claimed);
+   return send_with_fds(socket, &header, sizeof(header), fds, fd_count) &&
+          (!size || write(socket, data, size) == (ssize_t)size);
+}
+
+static void *
+server_thread(UNUSED void *arg)
+{
+   uint32_t length;
+   while (read_full(server_fds[1], &length, sizeof(length))) {
+      union render_client_op_request req;
+      if (!read_full(server_fds[1], &req, ntohl(length)))
+         break;
+      if (req.header.op != RENDER_CLIENT_OP_CREATE_CONTEXT || server_silent)
+         continue;
+
+      int fds[2];
+      socketpair(AF_UNIX, SOCK_STREAM, 0, fds);
+      const int one = 1;
+      setsockopt(fds[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+      made_context_fd = fds[0];
+      const struct render_client_op_create_context_reply reply = { .ok = true };
+      send_framed(server_fds[1], &reply, sizeof(reply), sizeof(reply), &fds[1], 1);
+      close(fds[1]);
+   }
+   return NULL;
+}
+
+static int
+get_server_fd(UNUSED uint32_t version)
+{
+   socketpair(AF_UNIX, SOCK_STREAM, 0, server_fds);
+   return server_fds[0];
+}
+
+static void
+fence_retire(UNUSED struct virgl_context *ctx,
+             UNUSED uint32_t ring_idx,
+             UNUSED uint64_t fence_id)
+{
+   retired_fences++;
+}
+
+static struct proxy_context *
+proxy_of(const struct peer *peer)
+{
+   return (struct proxy_context *)peer->base;
+}
+
+static bool
+peer_start(struct peer *peer)
+{
+   static uint32_t next_id = 1;
+   peer->base = proxy_context_create(next_id++, VIRTGPU_DRM_CAPSET_NEPTUNE, 4, "test");
+   if (!peer->base)
+      return false;
+   peer->base->fence_retire = fence_retire;
+   peer->fd = made_context_fd;
+
+   char control[CMSG_SPACE(sizeof(int) * 3)];
+   uint32_t length;
+   struct msghdr msg = {
+      .msg_iov = &(struct iovec){ .iov_base = &length, .iov_len = sizeof(length) },
+      .msg_iovlen = 1,
+      .msg_control = control,
+      .msg_controllen = sizeof(control),
+   };
+   if (recvmsg(peer->fd, &msg, MSG_WAITALL) != sizeof(length))
+      return false;
+   int fds[3];
+   memcpy(fds, CMSG_DATA(CMSG_FIRSTHDR(&msg)), sizeof(fds));
+   peer->shmem_fd = fds[0];
+   peer->memory_fd = fds[1];
+   peer->event_fd = fds[2];
+
+   struct render_context_op_init_request req;
+   return ntohl(length) == sizeof(req) && read_full(peer->fd, &req, sizeof(req)) &&
+          req.header.op == RENDER_CONTEXT_OP_INIT;
+}
+
+static void
+peer_close(struct peer *peer)
+{
+   close(peer->fd);
+   close(peer->shmem_fd);
+   close(peer->memory_fd);
+   close(peer->event_fd);
+}
+
+static void
+peer_stop(struct peer *peer)
+{
+   peer->base->destroy(peer->base);
+   peer_close(peer);
+}
+
+static bool
+ask(const struct peer *peer, uint32_t op, uint64_t size)
+{
+   const struct render_memory_request req = { .op = op, .size = size };
+   return send(peer->memory_fd, &req, sizeof(req), MSG_NOSIGNAL) == sizeof(req);
+}
+
+/* The descriptor, -1 for a refusal and -2 for a channel that has ended. */
+static int
+answer(const struct peer *peer)
+{
+   struct render_memory_reply reply;
+   int fd = -1, fd_count = 0;
+   const ssize_t s = proxy_socket_recv(peer->memory_fd, &reply, sizeof(reply),
+                                       MSG_WAITALL, &fd, 1, &fd_count);
+   if (s != sizeof(reply))
+      return -2;
+   if (fd_count != (int)reply.ok)
+      return -3;
+   return fd;
+}
+
+static int
+allocate(const struct peer *peer, uint64_t size)
+{
+   return ask(peer, RENDER_MEMORY_OP_ALLOCATE, size) ? answer(peer) : -2;
+}
+
+/* A release has no reply: an allocation behind it is served after it. */
+static bool
+settle(const struct peer *peer)
+{
+   return allocate(peer, 0) == -1;
+}
+
+static int
+test_memory_is_shared(void)
+{
+   const uint64_t page = getpagesize();
+   struct peer peer;
+   EXPECT(peer_start(&peer));
+
+   const int fd = allocate(&peer, 3 * page + 1);
+   EXPECT(fd >= 0);
+   struct stat st;
+   EXPECT(!fstat(fd, &st) && (uint64_t)st.st_size == 4 * page);
+   EXPECT(proxy_memory_get_held() == 4 * page);
+   int *map = mmap(NULL, 4 * page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+   EXPECT(map != MAP_FAILED);
+   EXPECT(map[0] == 0 && map[4 * page / sizeof(int) - 1] == 0);
+   munmap(map, 4 * page);
+   EXPECT(ftruncate(fd, 0) && errno == EINVAL);
+
+   EXPECT(ask(&peer, RENDER_MEMORY_OP_RELEASE, 3 * page + 1) && settle(&peer));
+   EXPECT(proxy_memory_get_held() == 0);
+   close(fd);
+   peer_stop(&peer);
+   return 1;
+}
+
+static int
+test_memory_sizes_are_bounded(void)
+{
+   struct peer a, b;
+   EXPECT(peer_start(&a) && peer_start(&b));
+
+   const uint64_t refused[] = { 0,          LIMIT + 1,      1ull << 40, INT64_MAX,
+                                1ull << 63, UINT64_MAX - 1, UINT64_MAX };
+   for (unsigned i = 0; i < ARRAY_SIZE(refused); i++)
+      EXPECT(allocate(&a, refused[i]) == -1);
+   EXPECT(proxy_memory_get_held() == 0);
+
+   const int first = allocate(&a, LIMIT - MB);
+   const int second = allocate(&b, MB);
+   EXPECT(first >= 0 && second >= 0);
+   EXPECT(allocate(&a, 1) == -1 && allocate(&b, 1) == -1);
+   EXPECT(ask(&b, RENDER_MEMORY_OP_RELEASE, MB) && settle(&b));
+   const int third = allocate(&a, MB);
+   EXPECT(third >= 0);
+
+   /* a context takes with it what it never gave back */
+   peer_stop(&a);
+   EXPECT(proxy_memory_get_held() == 0);
+   close(first);
+   close(second);
+   close(third);
+   peer_stop(&b);
+   return 1;
+}
+
+static int
+test_bad_memory_requests_end_the_channel(void)
+{
+   for (int i = 0; i < 4; i++) {
+      const int before = open_fd_count();
+      struct peer peer;
+      EXPECT(peer_start(&peer));
+      const int fd = allocate(&peer, MB);
+      EXPECT(fd >= 0);
+      close(fd);
+
+      switch (i) {
+      case 0: /* more than it holds */
+         EXPECT(ask(&peer, RENDER_MEMORY_OP_RELEASE, 2 * MB));
+         break;
+      case 1:
+         EXPECT(ask(&peer, RENDER_MEMORY_OP_RELEASE, UINT64_MAX));
+         break;
+      case 2:
+         EXPECT(ask(&peer, 7, MB));
+         break;
+      case 3: {
+         const struct render_memory_request req = { .size = MB };
+         int fds[100];
+         for (int j = 0; j < 100; j++)
+            fds[j] = peer.shmem_fd;
+         EXPECT(send_with_fds(peer.memory_fd, &req, sizeof(req), fds, 100));
+         break;
+      }
+      }
+      EXPECT(answer(&peer) == -2);
+      peer_stop(&peer);
+      EXPECT(proxy_memory_get_held() == 0);
+      EXPECT(open_fd_count() == before);
+   }
+   return 1;
+}
+
+/* One context asks without end and reads nothing. */
+static int
+test_unread_memory_holds_up_no_one(void)
+{
+   const int before = open_fd_count();
+   struct peer deaf, other;
+   EXPECT(peer_start(&deaf) && peer_start(&other));
+   fcntl(deaf.memory_fd, F_SETFL, O_NONBLOCK);
+
+   int stalled = 0;
+   while (stalled < 50) {
+      if (ask(&deaf, RENDER_MEMORY_OP_ALLOCATE, 1)) {
+         stalled = 0;
+      } else {
+         stalled++;
+         usleep(1000);
+      }
+   }
+   const int fd = allocate(&other, MB);
+   EXPECT(fd >= 0);
+   close(fd);
+
+   const int64_t start = now_ms();
+   peer_stop(&deaf);
+   EXPECT(now_ms() - start < 2000);
+   peer_stop(&other);
+   EXPECT(proxy_memory_get_held() == 0);
+   EXPECT(open_fd_count() == before);
+   return 1;
+}
+
+static int
+get_blob(const struct peer *peer, uint64_t size, struct virgl_context_blob *blob)
+{
+   static uint32_t next_id = 1;
+   return peer->base->get_blob(peer->base, next_id++, 1, size, 0, blob);
+}
+
+static struct render_context_op_create_resource_reply
+shm_reply(void)
+{
+   return (struct render_context_op_create_resource_reply){
+      .fd_type = VIRGL_RESOURCE_FD_SHM,
+      .map_info = VIRGL_RENDERER_MAP_CACHE_CACHED,
+   };
+}
+
+static int
+test_blob_of_the_workers_memory(void)
+{
+   struct peer peer;
+   EXPECT(peer_start(&peer));
+   const int fd = allocate(&peer, MB);
+   EXPECT(fd >= 0);
+
+   const struct render_context_op_create_resource_reply reply = shm_reply();
+   EXPECT(send_framed(peer.fd, &reply, sizeof(reply), sizeof(reply), &fd, 1));
+   struct virgl_context_blob blob = { 0 };
+   EXPECT(!get_blob(&peer, MB, &blob));
+   EXPECT(blob.type == VIRGL_RESOURCE_FD_SHM &&
+          blob.map_info == VIRGL_RENDERER_MAP_CACHE_CACHED);
+   struct stat st;
+   EXPECT(!fstat(blob.u.fd, &st) && st.st_size == MB);
+   close(blob.u.fd);
+   close(fd);
+   peer_stop(&peer);
+   return 1;
+}
+
+/* What a context may not hand out as a blob.  It stays in service. */
+static int
+test_wrong_blobs_are_refused(void)
+{
+   char path[] = "/tmp/proxy-context-XXXXXX";
+   const int file = mkstemp(path);
+   unlink(path);
+   EXPECT(!ftruncate(file, MB));
+   int pipe_fds[2], socket_fds[2];
+   EXPECT(!pipe(pipe_fds) && !socketpair(AF_UNIX, SOCK_STREAM, 0, socket_fds));
+   const int shm = os_create_anonymous_file(MB, "test");
+   const int small_shm = os_create_anonymous_file(MB - 1, "test");
+   const int tiny_shm = os_create_anonymous_file(1, "test");
+
+   struct peer peer;
+   EXPECT(peer_start(&peer));
+   const int before = open_fd_count();
+
+   const struct {
+      uint32_t type;
+      uint32_t map_info;
+      int fd;
+      uint64_t size;
+   } wrong[] = {
+      /* a file can shrink under the worker's mapping */
+      { VIRGL_RESOURCE_FD_SHM, 1, file, MB },
+      { VIRGL_RESOURCE_FD_SHM, 1, pipe_fds[0], MB },
+      { VIRGL_RESOURCE_FD_SHM, 1, socket_fds[0], MB },
+      { VIRGL_RESOURCE_FD_SHM, 1, tiny_shm, MB },
+      { VIRGL_RESOURCE_FD_SHM, 1, small_shm, 2 * MB },
+      { VIRGL_RESOURCE_FD_SHM, 1, shm, UINT64_MAX },
+      { VIRGL_RESOURCE_FD_SHM, 4, shm, MB },
+      { VIRGL_RESOURCE_FD_SHM, UINT32_MAX, shm, MB },
+      { VIRGL_RESOURCE_FD_SHM, 1, -1, MB },
+      { VIRGL_RESOURCE_FD_DMABUF, 1, shm, MB },
+      { VIRGL_RESOURCE_FD_OPAQUE, 1, shm, MB },
+      { VIRGL_RESOURCE_OPAQUE_HANDLE, 1, shm, MB },
+      { VIRGL_RESOURCE_FD_INVALID, 1, shm, MB },
+      { 12345, 1, shm, MB },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(wrong); i++) {
+      const struct render_context_op_create_resource_reply reply = {
+         .fd_type = wrong[i].type,
+         .map_info = wrong[i].map_info,
+      };
+      EXPECT(send_framed(peer.fd, &reply, sizeof(reply), sizeof(reply), &wrong[i].fd,
+                         wrong[i].fd >= 0));
+      struct virgl_context_blob blob = { 0 };
+      if (!get_blob(&peer, wrong[i].size, &blob)) {
+         fprintf(stderr, "    blob %u was taken\n", i);
+         return 0;
+      }
+      EXPECT(open_fd_count() == before);
+   }
+
+   const struct render_context_op_create_resource_reply reply = shm_reply();
+   EXPECT(send_framed(peer.fd, &reply, sizeof(reply), sizeof(reply), &shm, 1));
+   struct virgl_context_blob blob = { 0 };
+   EXPECT(!get_blob(&peer, MB, &blob));
+   close(blob.u.fd);
+
+   close(file);
+   close(shm);
+   close(small_shm);
+   close(tiny_shm);
+   for (int i = 0; i < 2; i++) {
+      close(pipe_fds[i]);
+      close(socket_fds[i]);
+   }
+   peer_stop(&peer);
+   return 1;
+}
+
+/* Replies of another length, and with more descriptors than are due, end the
+ * context's socket. */
+static int
+test_misframed_replies_end_the_context(void)
+{
+   const size_t due = sizeof(struct render_context_op_create_resource_reply);
+   const struct {
+      uint32_t claimed;
+      size_t sent;
+      int fd_count;
+   } wrong[] = {
+      { 0, 0, 0 },
+      { (uint32_t)due - 1, due - 1, 0 },
+      { (uint32_t)due + 1, due + 1, 0 },
+      { 4096, 4096, 0 },
+      { INT32_MAX, 4096, 0 },
+      { UINT32_MAX, 4096, 0 },
+      { (uint32_t)due, due, 2 },
+      { (uint32_t)due, due, 8 },
+      { (uint32_t)due, due, PROXY_SOCKET_MAX_RECEIVED_FD_COUNT },
+   };
+   static const char junk[4096];
+   int fds[PROXY_SOCKET_MAX_RECEIVED_FD_COUNT];
+   for (unsigned i = 0; i < ARRAY_SIZE(fds); i++)
+      fds[i] = STDIN_FILENO;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(wrong); i++) {
+      struct peer peer;
+      EXPECT(peer_start(&peer));
+      const int before = open_fd_count();
+      EXPECT(send_framed(peer.fd, junk, wrong[i].sent, wrong[i].claimed, fds,
+                         wrong[i].fd_count));
+      struct virgl_context_blob blob = { 0 };
+      EXPECT(get_blob(&peer, MB, &blob));
+      EXPECT(open_fd_count() == before);
+
+      const struct render_context_op_create_resource_reply reply = shm_reply();
+      send_framed(peer.fd, &reply, sizeof(reply), sizeof(reply), &peer.shmem_fd, 1);
+      EXPECT(get_blob(&peer, 1, &blob));
+      EXPECT(open_fd_count() == before);
+      peer_stop(&peer);
+   }
+   return 1;
+}
+
+/* Descriptors that come with a later part of the message count as well. */
+static int
+test_late_descriptors_are_counted(void)
+{
+   struct peer peer;
+   EXPECT(peer_start(&peer));
+   const int before = open_fd_count();
+   const struct render_context_op_create_resource_reply reply = shm_reply();
+   EXPECT(send_framed(peer.fd, NULL, 0, sizeof(reply), &peer.shmem_fd, 1));
+   const int fds[2] = { peer.shmem_fd, peer.shmem_fd };
+   EXPECT(send_with_fds(peer.fd, &reply, sizeof(reply), fds, 2));
+   struct virgl_context_blob blob = { 0 };
+   EXPECT(get_blob(&peer, 1, &blob));
+   EXPECT(open_fd_count() == before);
+   peer_stop(&peer);
+   return 1;
+}
+
+static void *
+drip_thread(void *arg)
+{
+   const struct peer *peer = arg;
+   const struct render_context_op_create_resource_reply reply = shm_reply();
+   const uint32_t header = htonl(sizeof(reply));
+   write(peer->fd, &header, sizeof(header));
+   for (unsigned i = 0; i < sizeof(reply); i++) {
+      if (write(peer->fd, (const char *)&reply + i, 1) != 1)
+         break;
+      usleep(SHORT_TIMEOUT_MS * 1000 / 4);
+   }
+   return NULL;
+}
+
+/* No reply, a reply of a byte at a time, and commands no one reads. */
+static int
+test_slow_contexts_are_cut_off(void)
+{
+   for (int i = 0; i < 3; i++) {
+      struct peer peer;
+      EXPECT(peer_start(&peer));
+      proxy_of(&peer)->socket.timeout_ms = SHORT_TIMEOUT_MS;
+
+      pthread_t thread;
+      if (i == 1)
+         pthread_create(&thread, NULL, drip_thread, &peer);
+
+      const int64_t start = now_ms();
+      if (i < 2) {
+         struct virgl_context_blob blob = { 0 };
+         EXPECT(get_blob(&peer, 1, &blob));
+      } else {
+         static const char commands[1 << 20];
+         EXPECT(peer.base->submit_cmd(peer.base, commands, sizeof(commands)));
+      }
+      const int64_t took = now_ms() - start;
+      EXPECT(took >= SHORT_TIMEOUT_MS - 10 && took < SHORT_TIMEOUT_MS * 5);
+      EXPECT(!proxy_socket_is_connected(&proxy_of(&peer)->socket));
+
+      if (i == 1)
+         pthread_join(thread, NULL);
+      peer_stop(&peer);
+   }
+   return 1;
+}
+
+static int
+test_silent_server_makes_no_context(void)
+{
+   struct proxy_socket *socket = &proxy_renderer.client->socket;
+   socket->timeout_ms = SHORT_TIMEOUT_MS;
+   server_silent = true;
+   const int64_t start = now_ms();
+   EXPECT(!proxy_context_create(1000, VIRTGPU_DRM_CAPSET_NEPTUNE, 4, "test"));
+   EXPECT(now_ms() - start < SHORT_TIMEOUT_MS * 5);
+   EXPECT(!proxy_context_create(1001, VIRTGPU_DRM_CAPSET_NEPTUNE, 4, "test"));
+   return 1;
+}
+
+static int64_t
+cpu_ms(void)
+{
+   struct rusage usage;
+   getrusage(RUSAGE_SELF, &usage);
+   return (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000 +
+          (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1000;
+}
+
+/* Its fences retire, and nothing spins on its closed socket. */
+static int
+test_gone_context_leaves_the_proxy_idle(void)
+{
+   struct peer peer;
+   EXPECT(peer_start(&peer));
+   retired_fences = 0;
+   for (int i = 0; i < 3; i++)
+      EXPECT(!peer.base->submit_fence(peer.base, 0, i, i));
+   peer_close(&peer);
+   for (int i = 0; i < 200 && retired_fences < 3; i++)
+      usleep(10000);
+   EXPECT(retired_fences == 3);
+
+   const int64_t cpu = cpu_ms();
+   usleep(500000);
+   EXPECT(cpu_ms() - cpu < 100);
+
+   EXPECT(peer.base->submit_fence(peer.base, 0, 0, 9));
+   struct virgl_context_blob blob = { 0 };
+   EXPECT(get_blob(&peer, 1, &blob));
+   peer.base->destroy(peer.base);
+   return 1;
+}
+
+static atomic_bool stop_flood;
+
+static void *
+flood_thread(void *arg)
+{
+   static const char junk[65536];
+   const int fd = *(int *)arg;
+   while (!stop_flood)
+      write(fd, junk, sizeof(junk));
+   return NULL;
+}
+
+static int
+test_flooded_eventfd_ends_with_the_context(void)
+{
+   struct peer peer;
+   EXPECT(peer_start(&peer));
+   stop_flood = false;
+   pthread_t threads[4];
+   for (int i = 0; i < 4; i++)
+      pthread_create(&threads[i], NULL, flood_thread, &peer.event_fd);
+   usleep(100000);
+
+   const int64_t start = now_ms();
+   peer.base->destroy(peer.base);
+   const int64_t took = now_ms() - start;
+   stop_flood = true;
+   for (int i = 0; i < 4; i++)
+      pthread_join(threads[i], NULL);
+   peer_close(&peer);
+   EXPECT(took < 2000);
+   return 1;
+}
+
+int
+main(void)
+{
+   printf("proxy context tests:\n");
+
+   const struct rlimit files = { 1024, 1024 };
+   setrlimit(RLIMIT_NOFILE, &files);
+   static const struct proxy_renderer_cbs cbs = { .get_server_fd = get_server_fd };
+   if (proxy_renderer_init(&cbs, VIRGL_RENDERER_NO_VIRGL | VIRGL_RENDERER_THREAD_SYNC |
+                                    VIRGL_RENDERER_ASYNC_FENCE_CB))
+      return 1;
+   pthread_t server;
+   pthread_create(&server, NULL, server_thread, NULL);
+   proxy_memory_set_limit(LIMIT);
+
+   RUN_TEST(test_memory_is_shared);
+   RUN_TEST(test_memory_sizes_are_bounded);
+   RUN_TEST(test_bad_memory_requests_end_the_channel);
+   RUN_TEST(test_unread_memory_holds_up_no_one);
+   RUN_TEST(test_blob_of_the_workers_memory);
+   RUN_TEST(test_wrong_blobs_are_refused);
+   RUN_TEST(test_misframed_replies_end_the_context);
+   RUN_TEST(test_late_descriptors_are_counted);
+   RUN_TEST(test_slow_contexts_are_cut_off);
+   RUN_TEST(test_gone_context_leaves_the_proxy_idle);
+   RUN_TEST(test_flooded_eventfd_ends_with_the_context);
+   RUN_TEST(test_silent_server_makes_no_context);
+
+   proxy_renderer_fini();
+   pthread_join(server, NULL);
+
+   printf("\n%d/%d tests passed\n", tests_run - tests_failed, tests_run);
+   return tests_failed ? 1 : 0;
+}
+
+#else /* RENDER_CONTEXT_MEMORY_SOCKET */
+
+int
+main(void)
+{
+   printf("proxy context tests: no memory socket here\n");
+   return 77;
+}
+
+#endif /* RENDER_CONTEXT_MEMORY_SOCKET */

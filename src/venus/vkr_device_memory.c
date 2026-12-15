@@ -16,7 +16,7 @@
 #include <sys/ioctl.h>
 #endif
 
-#include "util/anon_file.h"
+#include "virgl_shm.h"
 #include "vn_protocol_renderer_transport.h"
 
 #include "vkr_android.h"
@@ -310,6 +310,7 @@ struct vkr_shm {
    int fd;
    void *ptr;
    size_t size;
+   bool created;
 };
 
 /* Map the whole of fd at an address aligned to alignment, which may exceed
@@ -364,8 +365,9 @@ vkr_shm_create(int fd, uint64_t size, uint64_t alignment)
    if (!shm)
       return NULL;
 
-   shm->fd = fd < 0 ? os_create_anonymous_file(aligned_size, "vkr-host-mem")
-                    : os_dupfd_cloexec(fd);
+   shm->created = fd < 0;
+   shm->fd = shm->created ? virgl_shm_create(aligned_size, "vkr-host-mem")
+                          : os_dupfd_cloexec(fd);
    if (shm->fd < 0) {
       free(shm);
       return NULL;
@@ -374,6 +376,8 @@ vkr_shm_create(int fd, uint64_t size, uint64_t alignment)
    shm->ptr = vkr_shm_map_aligned(shm->fd, aligned_size, alignment);
    if (shm->ptr == MAP_FAILED) {
       close(shm->fd);
+      if (shm->created)
+         virgl_shm_release(aligned_size);
       free(shm);
       return NULL;
    }
@@ -390,6 +394,8 @@ vkr_shm_destroy(struct vkr_shm *shm)
 
    munmap(shm->ptr, shm->size);
    close(shm->fd);
+   if (shm->created)
+      virgl_shm_release(shm->size);
    free(shm);
 }
 

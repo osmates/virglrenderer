@@ -11,6 +11,8 @@
 #include "c11/threads.h"
 #include "virgl_context.h"
 
+#include "proxy_memory.h"
+
 /* matches virtio-gpu */
 #define PROXY_CONTEXT_TIMELINE_COUNT 64
 
@@ -43,6 +45,9 @@ struct proxy_context {
 
    /* this tracks resources early attached in get_blob */
    struct hash_table *resource_table;
+
+   /* makes the render worker's shared memory, with fd -1 when it makes its own */
+   struct proxy_memory memory;
 
    /* this is shared with the render worker */
    struct {

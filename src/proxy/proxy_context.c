@@ -707,6 +707,8 @@ proxy_context_destroy(struct virgl_context *base)
    if (ctx->fence_socket_fd >= 0)
       close(ctx->fence_socket_fd);
 
+   proxy_memory_fini(&ctx->memory);
+
    if (ctx->sync_thread.fence_eventfd.read_fd >= 0) {
       if (ctx->sync_thread.created) {
          ctx->sync_thread.stop = true;
@@ -859,16 +861,26 @@ proxy_context_init(struct proxy_context *ctx, uint32_t ctx_flags)
       .flags = ctx_flags,
       .shmem_size = ctx->shmem.size,
    };
-   /* the render server only signals the eventfd; pass the write end */
-   const int req_fds[2] = { ctx->shmem.fd, ctx->sync_thread.fence_eventfd.write_fd };
-   const int req_fd_count = req_fds[1] >= 0 ? 2 : 1;
-   if (!proxy_socket_send_request_with_fds(&ctx->socket, &req, sizeof(req), req_fds,
-                                           req_fd_count)) {
-      proxy_log("failed to initialize context");
-      return false;
+   int req_fds[3] = { ctx->shmem.fd };
+   int req_fd_count = 1;
+   int memory_fd = -1;
+   if (RENDER_CONTEXT_MEMORY_SOCKET) {
+      if (!proxy_memory_init(&ctx->memory, &memory_fd))
+         return false;
+      req_fds[req_fd_count++] = memory_fd;
    }
+   /* the render server only signals the eventfd; pass the write end */
+   if (ctx->sync_thread.fence_eventfd.write_fd >= 0)
+      req_fds[req_fd_count++] = ctx->sync_thread.fence_eventfd.write_fd;
 
-   return true;
+   const bool ok = proxy_socket_send_request_with_fds(&ctx->socket, &req, sizeof(req),
+                                                      req_fds, req_fd_count);
+   if (!ok)
+      proxy_log("failed to initialize context");
+   if (memory_fd >= 0)
+      close(memory_fd);
+
+   return ok;
 }
 
 struct virgl_context *
@@ -900,6 +912,7 @@ proxy_context_create(uint32_t ctx_id,
    proxy_socket_init(&ctx->socket, ctx_fd);
    ctx->capset_id = capset_id;
    ctx->fence_socket_fd = -1;
+   ctx->memory.fd = -1;
    ctx->shmem.fd = -1;
    mtx_init(&ctx->timeline_mutex, mtx_plain);
    mtx_init(&ctx->free_fences_mutex, mtx_plain);

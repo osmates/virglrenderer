@@ -1,0 +1,37 @@
+/*
+ * Copyright 2026 Ngo Quoc Dat
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef PROXY_MEMORY_H
+#define PROXY_MEMORY_H
+
+#include "proxy_common.h"
+
+#include "c11/threads.h"
+
+/* Makes one context's shared memory for it, from a thread of its own, so a
+ * context that stops reading holds up nothing but its own requests. */
+struct proxy_memory {
+   int fd;
+   thrd_t thread;
+   /* what the context was given and has not given back */
+   uint64_t held;
+};
+
+/* On success *out_context_fd is the context's end, which the caller owns. */
+bool
+proxy_memory_init(struct proxy_memory *mem, int *out_context_fd);
+
+void
+proxy_memory_fini(struct proxy_memory *mem);
+
+/* The most all contexts hold together: the machine's physical memory unless
+ * a test sets less. */
+void
+proxy_memory_set_limit(uint64_t limit);
+
+uint64_t
+proxy_memory_get_held(void);
+
+#endif /* PROXY_MEMORY_H */
