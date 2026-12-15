@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: MIT
  *
  * A stand-in for a Neptune backend library: the names the loader and the
- * capset look for.  Tests call none of them but the ABI versions.
+ * capset look for.  Tests call none of them but the ABI versions, and see
+ * what the loader gave dxmt_set_shared_memory.
  */
 
 #include <directx-native/dxn_embedder.h>
@@ -21,6 +22,19 @@ NPT_FIXTURE_ENTRY(CreateDXGIFactory1)
 NPT_FIXTURE_ENTRY(dxmt_event_create)
 NPT_FIXTURE_ENTRY(dxmt_event_close)
 NPT_FIXTURE_ENTRY(dxmt_event_dup_fd)
+
+__attribute__((visibility("default"))) int (*npt_fixture_create)(uint64_t size);
+__attribute__((visibility("default"))) void (*npt_fixture_release)(uint64_t size);
+
+__attribute__((visibility("default"))) int
+dxmt_set_shared_memory(int (*create)(uint64_t size), void (*release)(uint64_t size));
+__attribute__((visibility("default"))) int
+dxmt_set_shared_memory(int (*create)(uint64_t size), void (*release)(uint64_t size))
+{
+   npt_fixture_create = create;
+   npt_fixture_release = release;
+   return 0;
+}
 
 #ifdef NPT_FIXTURE_D3D12
 NPT_FIXTURE_ENTRY(D3D12CreateDevice)

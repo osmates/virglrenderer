@@ -141,7 +141,8 @@ proxy_context_retire_timeline_fences_locked(struct proxy_context *ctx,
    return true;
 }
 
-static void
+/* Returns the timelines that still have fences. */
+static uint64_t
 proxy_context_retire_fences_internal(struct proxy_context *ctx)
 {
    if (ctx->sync_thread.fence_eventfd.read_fd >= 0)
@@ -163,25 +164,33 @@ proxy_context_retire_fences_internal(struct proxy_context *ctx)
 
    if (proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
       mtx_unlock(&ctx->timeline_mutex);
+
+   return new_busy_mask;
 }
 
 static int
 proxy_context_sync_thread(void *arg)
 {
    struct proxy_context *ctx = arg;
-   struct pollfd poll_fds[2] = {
+   struct pollfd poll_fds[3] = {
       [0] = {
          .fd = ctx->sync_thread.fence_eventfd.read_fd,
          .events = POLLIN,
       },
       [1] = {
          .fd = ctx->socket.fd,
+         /* macOS reports a hangup only when asked */
+         .events = POLLHUP,
+      },
+      [2] = {
+         .fd = ctx->sync_thread.stop_eventfd.read_fd,
+         .events = POLLIN,
       },
    };
 
    assert(proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB);
 
-   while (!ctx->sync_thread.stop) {
+   while (true) {
       const int ret = poll(poll_fds, ARRAY_SIZE(poll_fds), -1);
       if (ret <= 0) {
          if (ret < 0 && (errno == EINTR || errno == EAGAIN))
@@ -191,7 +200,13 @@ proxy_context_sync_thread(void *arg)
          break;
       }
 
-      proxy_context_retire_fences_internal(ctx);
+      const uint64_t busy_mask = proxy_context_retire_fences_internal(ctx);
+      if (poll_fds[2].revents)
+         break;
+
+      /* Nothing follows a hangup, which poll would report again at once. */
+      if (poll_fds[1].revents && !busy_mask)
+         poll_fds[1].fd = -1;
    }
 
    return 0;
@@ -227,10 +242,6 @@ proxy_context_fence_socket_attach(struct proxy_context *ctx)
       if (flags >= 0)
          fcntl(fds[i], F_SETFD, flags | FD_CLOEXEC);
    }
-#ifdef SO_NOSIGPIPE
-   const int one = 1;
-   setsockopt(fds[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
 
    const struct render_context_op_attach_fence_socket_request req = {
       .header.op = RENDER_CONTEXT_OP_ATTACH_FENCE_SOCKET,
@@ -242,8 +253,8 @@ proxy_context_fence_socket_attach(struct proxy_context *ctx)
       close(fds[1]);
       return false;
    }
-   close(fds[1]);
-   ctx->fence_socket_fd = fds[0];
+   ctx->fence_context_fd = fds[1];
+   proxy_socket_init(&ctx->fence_socket, fds[0]);
    return true;
 }
 
@@ -253,10 +264,19 @@ proxy_context_fence_oob_submit(struct proxy_context *ctx,
                                uint32_t ring_idx,
                                uint32_t seqno)
 {
-   if (ctx->fence_socket_fd == -1 && !proxy_context_fence_socket_attach(ctx))
-      ctx->fence_socket_fd = -2;
-   if (ctx->fence_socket_fd < 0)
+   if (ctx->fence_socket.fd == -1 && !proxy_context_fence_socket_attach(ctx))
+      ctx->fence_socket.fd = -2;
+   if (ctx->fence_socket.fd < 0)
       return false;
+
+   if (ctx->fence_context_fd >= 0) {
+      char taken;
+      if (recv(ctx->fence_socket.fd, &taken, sizeof(taken), MSG_DONTWAIT) > 0 ||
+          !proxy_socket_is_connected(&ctx->socket)) {
+         close(ctx->fence_context_fd);
+         ctx->fence_context_fd = -1;
+      }
+   }
 
    const struct render_context_op_submit_fence_request req = {
       .header.op = RENDER_CONTEXT_OP_SUBMIT_FENCE,
@@ -264,27 +284,13 @@ proxy_context_fence_oob_submit(struct proxy_context *ctx,
       .ring_index = ring_idx,
       .seqno = seqno,
    };
-   const uint8_t *cur = (const uint8_t *)&req;
-   size_t left = sizeof(req);
-   while (left) {
-#ifdef MSG_NOSIGNAL
-      const ssize_t s = send(ctx->fence_socket_fd, cur, left, MSG_NOSIGNAL);
-#else
-      const ssize_t s = send(ctx->fence_socket_fd, cur, left, 0);
-#endif
-      if (s < 0) {
-         if (errno == EINTR || errno == EAGAIN)
-            continue;
-         proxy_log("fence channel: send failed (errno %d); falling back to "
-                   "the main socket", errno);
-         close(ctx->fence_socket_fd);
-         ctx->fence_socket_fd = -2;
-         return false;
-      }
-      cur += s;
-      left -= (size_t)s;
-   }
-   return true;
+   if (proxy_socket_send_record(&ctx->fence_socket, &req, sizeof(req)))
+      return true;
+
+   proxy_log("fence channel: send failed; falling back to the main socket");
+   proxy_socket_fini(&ctx->fence_socket);
+   ctx->fence_socket.fd = -2;
+   return false;
 }
 
 static int
@@ -338,11 +344,20 @@ proxy_context_submit_fence(struct virgl_context *base,
    if (proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
       mtx_lock(&ctx->timeline_mutex);
 
-   list_del(&fence->head);
-   ctx->timeline_busy_mask = old_busy_mask;
+   /* the context moves the seqnos, so its fence may have retired before this */
+   bool pending = false;
+   list_for_each_entry (struct proxy_fence, other, &timeline->fences, head)
+      pending |= other == fence;
+   if (pending) {
+      list_del(&fence->head);
+      ctx->timeline_busy_mask = old_busy_mask;
+   }
 
    if (proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB)
       mtx_unlock(&ctx->timeline_mutex);
+
+   if (!pending)
+      return 0;
 
    proxy_context_free_fence(ctx, fence);
    proxy_log("failed to submit fence");
@@ -418,6 +433,14 @@ validate_resource_fd_shm(int fd, uint64_t expected_size)
       proxy_log("failed to fstat shm fd");
       return false;
    }
+#ifdef __APPLE__
+   /* Alone among descriptors a POSIX shm has no file type, and it never
+    * shrinks, where a file could under the mappings made of it. */
+   if (st.st_mode & S_IFMT) {
+      proxy_log("fd of type 0%o is no shm", st.st_mode & S_IFMT);
+      return false;
+   }
+#endif
    if ((uint64_t)st.st_size < expected_size) {
       proxy_log("shm size(%" PRIu64 ") smaller than expected(%" PRIu64 ")",
                 (uint64_t)st.st_size, expected_size);
@@ -519,6 +542,7 @@ proxy_context_get_blob(struct virgl_context *base,
 
    bool reply_fd_valid = false;
    switch (reply.fd_type) {
+#ifndef __APPLE__
    case VIRGL_RESOURCE_FD_DMABUF:
       /* TODO validate the fd is dmabuf >= blob_size */
       reply_fd_valid = true;
@@ -527,6 +551,7 @@ proxy_context_get_blob(struct virgl_context *base,
       /* this will be validated when imported by the client */
       reply_fd_valid = true;
       break;
+#endif
    case VIRGL_RESOURCE_FD_SHM:
       /* validate the seals and size here */
       reply_fd_valid = !add_required_seals_to_fd(reply_fd) &&
@@ -535,6 +560,8 @@ proxy_context_get_blob(struct virgl_context *base,
    default:
       break;
    }
+   if (reply.map_info > VIRGL_RENDERER_MAP_CACHE_WC)
+      reply_fd_valid = false;
    if (!reply_fd_valid) {
       proxy_log("invalid fd type %d for blob %" PRIu64, reply.fd_type, blob_id);
       close(reply_fd);
@@ -683,17 +710,21 @@ proxy_context_destroy(struct virgl_context *base)
    if (!proxy_client_destroy_context(ctx->client, ctx->base.ctx_id))
       proxy_log("failed to destroy ctx %d", ctx->base.ctx_id);
 
-   if (ctx->fence_socket_fd >= 0)
-      close(ctx->fence_socket_fd);
+   if (ctx->fence_socket.fd >= 0)
+      proxy_socket_fini(&ctx->fence_socket);
+   if (ctx->fence_context_fd >= 0)
+      close(ctx->fence_context_fd);
+
+   proxy_memory_fini(&ctx->memory);
 
    if (ctx->sync_thread.fence_eventfd.read_fd >= 0) {
       if (ctx->sync_thread.created) {
-         ctx->sync_thread.stop = true;
-         write_eventfd(ctx->sync_thread.fence_eventfd.write_fd, 1);
+         write_eventfd(ctx->sync_thread.stop_eventfd.write_fd, 1);
          thrd_join(ctx->sync_thread.thread, NULL);
       }
 
       close_eventfd(&ctx->sync_thread.fence_eventfd);
+      close_eventfd(&ctx->sync_thread.stop_eventfd);
    }
 
    if (ctx->shmem.ptr)
@@ -756,6 +787,11 @@ proxy_context_init_fencing(struct proxy_context *ctx)
    }
 
    if (proxy_renderer.flags & VIRGL_RENDERER_ASYNC_FENCE_CB) {
+      if (create_eventfd(0, &ctx->sync_thread.stop_eventfd)) {
+         proxy_log("failed to create stop eventfd");
+         return false;
+      }
+
       int ret = thrd_create(&ctx->sync_thread.thread, proxy_context_sync_thread, ctx);
       if (ret != thrd_success) {
          proxy_log("failed to create sync thread");
@@ -838,9 +874,17 @@ proxy_context_init(struct proxy_context *ctx, uint32_t ctx_flags)
       .flags = ctx_flags,
       .shmem_size = ctx->shmem.size,
    };
+   int req_fds[3] = { ctx->shmem.fd };
+   int req_fd_count = 1;
+   if (RENDER_CONTEXT_MEMORY_SOCKET) {
+      if (!proxy_memory_init(&ctx->memory, &req_fds[req_fd_count]))
+         return false;
+      req_fd_count++;
+   }
    /* the render server only signals the eventfd; pass the write end */
-   const int req_fds[2] = { ctx->shmem.fd, ctx->sync_thread.fence_eventfd.write_fd };
-   const int req_fd_count = req_fds[1] >= 0 ? 2 : 1;
+   if (ctx->sync_thread.fence_eventfd.write_fd >= 0)
+      req_fds[req_fd_count++] = ctx->sync_thread.fence_eventfd.write_fd;
+
    if (!proxy_socket_send_request_with_fds(&ctx->socket, &req, sizeof(req), req_fds,
                                            req_fd_count)) {
       proxy_log("failed to initialize context");
@@ -878,13 +922,17 @@ proxy_context_create(uint32_t ctx_id,
    ctx->client = client;
    proxy_socket_init(&ctx->socket, ctx_fd);
    ctx->capset_id = capset_id;
-   ctx->fence_socket_fd = -1;
+   ctx->fence_socket.fd = -1;
+   ctx->fence_context_fd = -1;
+   ctx->memory.fd = -1;
    ctx->shmem.fd = -1;
    mtx_init(&ctx->timeline_mutex, mtx_plain);
    mtx_init(&ctx->free_fences_mutex, mtx_plain);
    list_inithead(&ctx->free_fences);
    ctx->sync_thread.fence_eventfd.read_fd = -1;
    ctx->sync_thread.fence_eventfd.write_fd = -1;
+   ctx->sync_thread.stop_eventfd.read_fd = -1;
+   ctx->sync_thread.stop_eventfd.write_fd = -1;
 
    if (!proxy_context_init(ctx, ctx_flags)) {
       proxy_context_destroy(&ctx->base);

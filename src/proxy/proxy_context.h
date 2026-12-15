@@ -11,6 +11,8 @@
 #include "c11/threads.h"
 #include "virgl_context.h"
 
+#include "proxy_memory.h"
+
 /* matches virtio-gpu */
 #define PROXY_CONTEXT_TIMELINE_COUNT 64
 
@@ -36,13 +38,18 @@ struct proxy_context {
     * write end of a socketpair whose read end a dedicated server thread
     * drains, so arrival-order-tolerant fences (Neptune event rings)
     * register without queueing behind the worker's dispatch backlog.
-    * -1 = not attached yet, -2 = attach failed / channel dead (all
+    * fd -1 = not attached yet, -2 = attach failed / channel dead (all
     * fences then take the synchronous main-socket path).  Written only
     * from the submit_fence caller thread. */
-   int fence_socket_fd;
+   struct proxy_socket fence_socket;
+   /* the context's end, until it says that it took it */
+   int fence_context_fd;
 
    /* this tracks resources early attached in get_blob */
    struct hash_table *resource_table;
+
+   /* makes the render worker's shared memory, with fd -1 when it makes its own */
+   struct proxy_memory memory;
 
    /* this is shared with the render worker */
    struct {
@@ -68,7 +75,8 @@ struct proxy_context {
       /* when VIRGL_RENDERER_ASYNC_FENCE_CB is also set */
       thrd_t thread;
       bool created;
-      bool stop;
+      /* the context holds the other eventfd's write end, and could keep it full */
+      struct virgl_eventfd stop_eventfd;
    } sync_thread;
 };
 

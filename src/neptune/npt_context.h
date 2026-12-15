@@ -78,6 +78,9 @@ struct npt_resource {
    /* fd is a GPU dmabuf rather than a memfd; u.data maps it. */
    bool dmabuf_backed;
 
+   /* Made here by virgl_shm_create. */
+   bool created;
+
    /* Made here for a blob no other context shares, and its fd given to
     * no D3D library: its memory may go, zeroed, to a later blob. */
    bool recyclable;

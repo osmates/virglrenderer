@@ -244,11 +244,14 @@ int write_eventfd(int fd, uint64_t val)
 
 void flush_eventfd(int fd)
 {
-    ssize_t len;
-    uint64_t value;
-    do {
-       len = read(fd, &value, sizeof(value));
-    } while ((len == -1 && errno == EINTR) || len == sizeof(value));
+    /* What a pipe holds at most, so that a writer that never stops cannot keep
+     * the reader here. */
+    for (int i = 0; i < 16; i++) {
+       uint64_t values[512];
+       const ssize_t len = read(fd, values, sizeof(values));
+       if (len != sizeof(values) && !(len == -1 && errno == EINTR))
+          break;
+    }
 }
 
 const struct log_levels_lut {

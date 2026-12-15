@@ -120,6 +120,13 @@ if with_fuzzer
    subdir('fuzzer')
 endif
 
+if with_render_server != ''
+   test_proxy_context = executable('test_proxy_context', 'test_proxy_context.c',
+                                   include_directories : include_directories('../src'),
+                                   dependencies : [libvirglrenderer_dep, drm_uapi_dep])
+   test('test_proxy_context', test_proxy_context)
+endif
+
 if with_neptune
    dxn_headers_dep = dependency('directx-native-headers',
       fallback : ['directx-native', 'directx_native_headers_dep'])

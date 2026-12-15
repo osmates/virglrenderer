@@ -27,8 +27,8 @@
 #include "npt_ring.h"
 #include "npt_shared.h"
 #include "neptune-protocol/npt_protocol_host_dispatch.h"
-#include "util/anon_file.h"
 #include "util/os_file.h"
+#include "virgl_shm.h"
 #define XXH_INLINE_ALL
 #include "util/xxhash.h"
 
@@ -70,6 +70,8 @@ npt_resource_free(struct npt_resource *res)
          munmap(res->u.data, res->size);
       if (res->u.fd >= 0)
          close(res->u.fd);
+      if (res->created)
+         virgl_shm_release(res->size);
       break;
    case VIRGL_RESOURCE_FD_DMABUF:
    case VIRGL_RESOURCE_FD_OPAQUE:
@@ -118,6 +120,7 @@ npt_context_cache_shm(struct npt_context *ctx, struct npt_resource *res)
    if (full) {
       munmap(oldest.data, oldest.size);
       close(oldest.fd);
+      virgl_shm_release(oldest.size);
    }
    free(res);
    return true;
@@ -153,6 +156,7 @@ npt_context_drop_cached_shm(struct npt_context *ctx)
    for (uint32_t i = 0; i < ctx->shm_cache_count; i++) {
       munmap(ctx->shm_cache[i].data, ctx->shm_cache[i].size);
       close(ctx->shm_cache[i].fd);
+      virgl_shm_release(ctx->shm_cache[i].size);
    }
    ctx->shm_cache_count = 0;
 }
@@ -2607,7 +2611,7 @@ npt_context_create_resource(struct npt_context *ctx,
       if (recyclable)
          fd = npt_context_take_cached_shm(ctx, blob_size, &data);
       if (fd < 0 && !dmabuf_backed)
-         fd = os_create_anonymous_file(blob_size, "npt-shmem");
+         fd = virgl_shm_create(blob_size, "npt-shmem");
       if (fd < 0)
          return false;
 
@@ -2615,6 +2619,8 @@ npt_context_create_resource(struct npt_context *ctx,
          data = mmap(NULL, blob_size, PROT_WRITE | PROT_READ, MAP_SHARED, fd, 0);
       if (data == MAP_FAILED) {
          close(fd);
+         if (!dmabuf_backed)
+            virgl_shm_release(blob_size);
          return false;
       }
 
@@ -2622,6 +2628,8 @@ npt_context_create_resource(struct npt_context *ctx,
       if (!res) {
          munmap(data, blob_size);
          close(fd);
+         if (!dmabuf_backed)
+            virgl_shm_release(blob_size);
          return false;
       }
 
@@ -2630,6 +2638,7 @@ npt_context_create_resource(struct npt_context *ctx,
       res->size = blob_size;
       res->u.data = data;
       res->dmabuf_backed = dmabuf_backed;
+      res->created = !dmabuf_backed;
       res->recyclable = recyclable;
 
 #ifdef __linux__
@@ -2657,6 +2666,8 @@ npt_context_create_resource(struct npt_context *ctx,
          if (res->u.fd >= 0)
             close(res->u.fd);
          close(fd);
+         if (!dmabuf_backed)
+            virgl_shm_release(blob_size);
          free(res);
          return false;
       }

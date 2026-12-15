@@ -9,7 +9,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#include "util/anon_file.h"
+#include "virgl_shm.h"
 #include "vn_protocol_renderer_device.h"
 
 #include "vkr_context.h"
@@ -22,7 +22,7 @@ static void
 vkr_shm_alloc_init_once(void)
 {
    const size_t page_size = getpagesize();
-   int fd = os_create_anonymous_file(page_size, "vkr-shm");
+   int fd = virgl_shm_create(page_size, "vkr-shm");
    if (fd < 0) {
       if (VKR_DEBUG(INIT))
          vkr_log("failed to create shm probe fd: %s", strerror(errno));
@@ -34,6 +34,7 @@ vkr_shm_alloc_init_once(void)
       if (VKR_DEBUG(INIT))
          vkr_log("failed to seal shm probe fd: %s", strerror(errno));
       close(fd);
+      virgl_shm_release(page_size);
       return;
    }
 #endif
@@ -43,11 +44,13 @@ vkr_shm_alloc_init_once(void)
       if (VKR_DEBUG(INIT))
          vkr_log("failed to map shm probe fd: %s", strerror(errno));
       close(fd);
+      virgl_shm_release(page_size);
       return;
    }
 
    munmap(ptr, page_size);
    close(fd);
+   virgl_shm_release(page_size);
    vkr_shm_alloc_supported = true;
 }
 

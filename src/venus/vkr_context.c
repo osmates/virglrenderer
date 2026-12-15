@@ -9,7 +9,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#include "util/anon_file.h"
+#include "virgl_shm.h"
 #include "vn_protocol_renderer_dispatches.h"
 
 #define XXH_INLINE_ALL
@@ -194,8 +194,11 @@ vkr_context_free_resource(struct hash_entry *entry)
       vkr_ahb_release(res->ahb);
    else if (res->fd_valid)
       close(res->u.fd);
-   else if (res->u.data)
+   else if (res->u.data) {
       munmap(res->u.data, res->size);
+      /* an imported shm keeps its fd where a release counts */
+      virgl_shm_release(res->size);
+   }
    free(res);
 }
 
@@ -308,13 +311,14 @@ vkr_context_create_resource_from_shm(struct vkr_context *ctx,
    const size_t page_size = getpagesize();
    const uint64_t alloc_size = (blob_size + page_size - 1) & ~(page_size - 1);
 
-   int fd = os_create_anonymous_file(alloc_size, "vkr-shmem");
+   int fd = virgl_shm_create(alloc_size, "vkr-shmem");
    if (fd < 0)
       return false;
 
    void *mmap_ptr = mmap(NULL, alloc_size, PROT_WRITE | PROT_READ, MAP_SHARED, fd, 0);
    if (mmap_ptr == MAP_FAILED) {
       close(fd);
+      virgl_shm_release(alloc_size);
       return false;
    }
 
@@ -322,6 +326,7 @@ vkr_context_create_resource_from_shm(struct vkr_context *ctx,
                                              VIRGL_RESOURCE_FD_SHM, -1, mmap_ptr, NULL)) {
       munmap(mmap_ptr, alloc_size);
       close(fd);
+      virgl_shm_release(alloc_size);
       return false;
    }
 

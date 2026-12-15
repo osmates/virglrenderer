@@ -13,6 +13,15 @@
 /* this covers the command line options and the socket type */
 #define RENDER_SERVER_VERSION 0
 
+/* Whether a context process has its shared memory made for it: macOS keeps a
+ * sandboxed process from making its own.
+ */
+#if defined(__APPLE__) && defined(ENABLE_RENDER_SERVER_WORKER_PROCESS)
+#define RENDER_CONTEXT_MEMORY_SOCKET 1
+#else
+#define RENDER_CONTEXT_MEMORY_SOCKET 0
+#endif
+
 /* The protocol itself is internal to virglrenderer.  There is no backward
  * compatibility to be kept.
  */
@@ -121,6 +130,9 @@ struct render_context_op_nop_request {
  * atomic_uint represents the current sequence number of a ring (as defined by
  * the virtio-gpu spec).
  *
+ * The memory socket is there when RENDER_CONTEXT_MEMORY_SOCKET is set.  See
+ * struct render_memory_request.
+ *
  * The eventfd is optional.  When given, it will be written to when there are
  * changes to any of the sequence numbers.
  *
@@ -130,7 +142,7 @@ struct render_context_op_init_request {
    struct render_context_op_header header;
    uint32_t flags; /* VIRGL_RENDERER_CONTEXT_FLAG_*/
    size_t shmem_size;
-   /* followed by 1 shmem fd and optionally 1 eventfd */
+   /* followed by 1 shmem fd, the memory socket fd if any, and optionally 1 eventfd */
 };
 
 /* Export a blob resource from the context
@@ -230,6 +242,10 @@ struct render_context_op_submit_fence_request {
  * timeline range): the host pairs them with ARM commands and explicitly
  * parks whichever side arrives first.  Low rings retire in dispatch order
  * ("everything before me was consumed") and must stay on the main socket.
+ *
+ * The context writes one byte to the socket once it has it.  Until then the
+ * sender keeps its copy of the fd: macOS empties a socket that nothing but a
+ * message in flight holds, whenever any Unix socket of the system closes.
  */
 struct render_context_op_attach_fence_socket_request {
    struct render_context_op_header header;
@@ -245,6 +261,27 @@ union render_context_op_request {
    struct render_context_op_submit_cmd_request submit_cmd;
    struct render_context_op_submit_fence_request submit_fence;
    struct render_context_op_attach_fence_socket_request attach_fence_socket;
+};
+
+/* Requests a context sends over its memory socket, a SOCK_STREAM socket of
+ * fixed-size records.  Any of the context's threads may send one; ALLOCATE
+ * alone has a reply.
+ */
+enum render_memory_op {
+   RENDER_MEMORY_OP_ALLOCATE = 0,
+   /* the context dropped its mappings and descriptors of that many bytes */
+   RENDER_MEMORY_OP_RELEASE,
+};
+
+struct render_memory_request {
+   uint32_t op; /* enum render_memory_op */
+   uint32_t pad;
+   uint64_t size;
+};
+
+struct render_memory_reply {
+   uint32_t ok;
+   /* followed by 1 shmem fd if ok */
 };
 
 #ifdef __APPLE__
