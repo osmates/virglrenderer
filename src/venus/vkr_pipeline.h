@@ -36,6 +36,7 @@ struct vkr_pipeline {
    struct vkr_object base;
 
    bool graphics_library;
+   VkShaderStageFlags stages;
 };
 VKR_DEFINE_OBJECT_CAST(pipeline, VK_OBJECT_TYPE_PIPELINE, VkPipeline)
 

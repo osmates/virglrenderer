@@ -525,6 +525,8 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
       else if (!strcmp(props->extensionName,
                        VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME))
          physical_dev->EXT_image_drm_format_modifier = true;
+      else if (!strcmp(props->extensionName, VK_EXT_MESH_SHADER_EXTENSION_NAME))
+         physical_dev->EXT_mesh_shader = true;
       else if (!strcmp(props->extensionName, VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME))
          physical_dev->KHR_portability_subset = true;
 

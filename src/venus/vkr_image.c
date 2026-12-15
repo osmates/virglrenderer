@@ -92,6 +92,7 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
    if (!img)
       return;
 
+   img->type = info->imageType;
    img->format = info->format;
    img->tiling = info->tiling;
    img->extent = info->extent;
@@ -258,7 +259,7 @@ vkr_dispatch_vkGetImageDrmFormatModifierPropertiesEXT(
                                                           args->pProperties);
 }
 
-static uint32_t
+uint32_t
 vkr_format_get_plane_count(VkFormat format)
 {
    switch (format) {
@@ -293,20 +294,129 @@ vkr_format_get_plane_count(VkFormat format)
    }
 }
 
+static VkImageAspectFlags
+vkr_format_get_aspects(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_D16_UNORM:
+   case VK_FORMAT_X8_D24_UNORM_PACK32:
+   case VK_FORMAT_D32_SFLOAT:
+      return VK_IMAGE_ASPECT_DEPTH_BIT;
+   case VK_FORMAT_S8_UINT:
+      return VK_IMAGE_ASPECT_STENCIL_BIT;
+   case VK_FORMAT_D16_UNORM_S8_UINT:
+   case VK_FORMAT_D24_UNORM_S8_UINT:
+   case VK_FORMAT_D32_SFLOAT_S8_UINT:
+      return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+   default:
+      break;
+   }
+
+   switch (vkr_format_get_plane_count(format)) {
+   case 3:
+      return VK_IMAGE_ASPECT_PLANE_0_BIT | VK_IMAGE_ASPECT_PLANE_1_BIT |
+             VK_IMAGE_ASPECT_PLANE_2_BIT;
+   case 2:
+      return VK_IMAGE_ASPECT_PLANE_0_BIT | VK_IMAGE_ASPECT_PLANE_1_BIT;
+   default:
+      return VK_IMAGE_ASPECT_COLOR_BIT;
+   }
+}
+
+/* Drivers keep an array entry for each bit. */
+static bool
+vkr_image_aspects_fit(const struct vkr_image *img, VkImageAspectFlags aspects)
+{
+   return aspects && !(aspects & ~vkr_format_get_aspects(img->format)) &&
+          (util_bitcount(aspects) == 1 ||
+           aspects == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
+}
+
+/* 0 for a view whose aspects or format the image doesn't have */
+static uint32_t
+vkr_image_view_planes(const struct vkr_image *img, const VkImageViewCreateInfo *info)
+{
+   const VkImageAspectFlags aspects = info->subresourceRange.aspectMask;
+   const uint32_t image_planes = vkr_format_get_plane_count(img->format);
+
+   if (image_planes > 1 && aspects == VK_IMAGE_ASPECT_COLOR_BIT)
+      return info->format == img->format ? image_planes : 0;
+   if (!vkr_image_aspects_fit(img, aspects) ||
+       vkr_format_get_plane_count(info->format) != 1)
+      return 0;
+   if ((aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) &&
+       info->format != img->format)
+      return 0;
+   return 1;
+}
+
+static bool
+vkr_subresources_fit(uint32_t first, uint32_t count, uint32_t size)
+{
+   STATIC_ASSERT(VK_REMAINING_MIP_LEVELS == VK_REMAINING_ARRAY_LAYERS);
+   return count == VK_REMAINING_MIP_LEVELS ? first < size
+                                           : count && vkr_range_fits(first, count, size);
+}
+
+bool
+vkr_image_layers_fit(const struct vkr_image *img, const VkImageSubresourceLayers *layers)
+{
+   return img && vkr_image_aspects_fit(img, layers->aspectMask) &&
+          layers->mipLevel < img->mip_levels &&
+          vkr_subresources_fit(layers->baseArrayLayer, layers->layerCount,
+                               img->array_layers);
+}
+
+bool
+vkr_image_ranges_fit(const struct vkr_image *img,
+                     const VkImageSubresourceRange *ranges,
+                     uint32_t count)
+{
+   if (!img)
+      return false;
+
+   for (uint32_t i = 0; i < count; i++) {
+      if (!vkr_image_aspects_fit(img, ranges[i].aspectMask) ||
+          !vkr_subresources_fit(ranges[i].baseMipLevel, ranges[i].levelCount,
+                                img->mip_levels) ||
+          !vkr_subresources_fit(ranges[i].baseArrayLayer, ranges[i].layerCount,
+                                img->array_layers))
+         return false;
+   }
+   return true;
+}
+
+static bool
+vkr_image_view_range_fits(const struct vkr_image *img, const VkImageViewCreateInfo *info)
+{
+   const VkImageSubresourceRange *range = &info->subresourceRange;
+   const bool slices =
+      img->type == VK_IMAGE_TYPE_3D && (info->viewType == VK_IMAGE_VIEW_TYPE_2D ||
+                                        info->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+
+   if (!vkr_subresources_fit(range->baseMipLevel, range->levelCount, img->mip_levels))
+      return false;
+   return vkr_subresources_fit(
+      range->baseArrayLayer, range->layerCount,
+      slices ? u_minify(img->extent.depth, range->baseMipLevel) : img->array_layers);
+}
+
 static void
 vkr_dispatch_vkCreateImageView(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCreateImageView *args)
 {
    const VkImageViewCreateInfo *info = args->pCreateInfo;
-   const VkImageAspectFlags planes =
-      info->subresourceRange.aspectMask &
-      (VK_IMAGE_ASPECT_PLANE_0_BIT | VK_IMAGE_ASPECT_PLANE_1_BIT |
-       VK_IMAGE_ASPECT_PLANE_2_BIT);
+   const struct vkr_image *img = vkr_image_from_handle(info->image);
+   const uint32_t plane_count = img ? vkr_image_view_planes(img, info) : 0;
+
+   if (!plane_count || !vkr_image_view_range_fits(img, info)) {
+      vkr_context_set_fatal(dispatch->data);
+      return;
+   }
 
    struct vkr_image_view *view = vkr_image_view_create_and_add(dispatch->data, args);
    if (view)
-      view->plane_count =
-         MAX2(util_bitcount(planes), vkr_format_get_plane_count(info->format));
+      view->plane_count = plane_count;
 }
 
 static void
@@ -327,6 +437,16 @@ vkr_dispatch_vkCreateSampler(struct vn_dispatch_context *dispatch,
          ? vkr_sampler_ycbcr_conversion_from_handle(conversion_info->conversion)
          : NULL;
 
+   /* Only a format with several planes may filter chroma in its own way, and drivers have
+    * no room for the second filter of another.
+    */
+   if (conversion && conversion->plane_count == 1 &&
+       (args->pCreateInfo->magFilter != conversion->chroma_filter ||
+        args->pCreateInfo->minFilter != conversion->chroma_filter)) {
+      vkr_context_set_fatal(dispatch->data);
+      return;
+   }
+
    struct vkr_sampler *sampler = vkr_sampler_create_and_add(dispatch->data, args);
    if (sampler && conversion)
       sampler->plane_count = conversion->plane_count;
@@ -344,10 +464,15 @@ vkr_dispatch_vkCreateSamplerYcbcrConversion(
    struct vn_dispatch_context *dispatch,
    struct vn_command_vkCreateSamplerYcbcrConversion *args)
 {
+   const VkSamplerYcbcrConversionCreateInfo *info = args->pCreateInfo;
+
    struct vkr_sampler_ycbcr_conversion *conversion =
       vkr_sampler_ycbcr_conversion_create_and_add(dispatch->data, args);
-   if (conversion)
-      conversion->plane_count = vkr_format_get_plane_count(args->pCreateInfo->format);
+   if (!conversion)
+      return;
+
+   conversion->plane_count = vkr_format_get_plane_count(info->format);
+   conversion->chroma_filter = info->chromaFilter;
 }
 
 static void

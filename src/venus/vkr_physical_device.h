@@ -30,6 +30,7 @@ struct vkr_physical_device {
 
    bool EXT_external_memory_host;
    bool EXT_image_drm_format_modifier;
+   bool EXT_mesh_shader;
 
    bool ANDROID_external_memory_android_hardware_buffer;
    bool EXT_queue_family_foreign;

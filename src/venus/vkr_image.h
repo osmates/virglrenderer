@@ -11,6 +11,7 @@
 struct vkr_image {
    struct vkr_object base;
 
+   VkImageType type;
    VkFormat format;
    VkImageTiling tiling;
    VkExtent3D extent;
@@ -18,6 +19,19 @@ struct vkr_image {
    uint32_t array_layers;
 };
 VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
+
+uint32_t
+vkr_format_get_plane_count(VkFormat format);
+
+/* of a copy, a blit or a resolve */
+bool
+vkr_image_layers_fit(const struct vkr_image *img, const VkImageSubresourceLayers *layers);
+
+/* of a clear */
+bool
+vkr_image_ranges_fit(const struct vkr_image *img,
+                     const VkImageSubresourceRange *ranges,
+                     uint32_t count);
 
 struct vkr_image_view {
    struct vkr_object base;
@@ -38,6 +52,7 @@ struct vkr_sampler_ycbcr_conversion {
    struct vkr_object base;
 
    uint32_t plane_count;
+   VkFilter chroma_filter;
 };
 VKR_DEFINE_OBJECT_CAST(sampler_ycbcr_conversion,
                        VK_OBJECT_TYPE_SAMPLER_YCBCR_CONVERSION,

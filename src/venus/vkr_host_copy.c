@@ -17,6 +17,51 @@ struct vkr_format_block {
    uint32_t height;
 };
 
+struct vkr_planar_format {
+   VkFormat format;
+   uint32_t component_size;
+   uint32_t chroma_width_shift;
+   uint32_t chroma_height_shift;
+};
+
+/* NULL for a format with one plane */
+static const struct vkr_planar_format *
+vkr_format_get_planar(VkFormat format)
+{
+   static const struct vkr_planar_format planar[] = {
+      { VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM, 1, 1, 1 },
+      { VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, 1, 1, 1 },
+      { VK_FORMAT_G8_B8_R8_3PLANE_422_UNORM, 1, 1, 0 },
+      { VK_FORMAT_G8_B8R8_2PLANE_422_UNORM, 1, 1, 0 },
+      { VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM, 1, 0, 0 },
+      { VK_FORMAT_G8_B8R8_2PLANE_444_UNORM, 1, 0, 0 },
+      { VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_420_UNORM_3PACK16, 2, 1, 1 },
+      { VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16, 2, 1, 1 },
+      { VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_422_UNORM_3PACK16, 2, 1, 0 },
+      { VK_FORMAT_G10X6_B10X6R10X6_2PLANE_422_UNORM_3PACK16, 2, 1, 0 },
+      { VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_444_UNORM_3PACK16, 2, 0, 0 },
+      { VK_FORMAT_G10X6_B10X6R10X6_2PLANE_444_UNORM_3PACK16, 2, 0, 0 },
+      { VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_420_UNORM_3PACK16, 2, 1, 1 },
+      { VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16, 2, 1, 1 },
+      { VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_422_UNORM_3PACK16, 2, 1, 0 },
+      { VK_FORMAT_G12X4_B12X4R12X4_2PLANE_422_UNORM_3PACK16, 2, 1, 0 },
+      { VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_444_UNORM_3PACK16, 2, 0, 0 },
+      { VK_FORMAT_G12X4_B12X4R12X4_2PLANE_444_UNORM_3PACK16, 2, 0, 0 },
+      { VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM, 2, 1, 1 },
+      { VK_FORMAT_G16_B16R16_2PLANE_420_UNORM, 2, 1, 1 },
+      { VK_FORMAT_G16_B16_R16_3PLANE_422_UNORM, 2, 1, 0 },
+      { VK_FORMAT_G16_B16R16_2PLANE_422_UNORM, 2, 1, 0 },
+      { VK_FORMAT_G16_B16_R16_3PLANE_444_UNORM, 2, 0, 0 },
+      { VK_FORMAT_G16_B16R16_2PLANE_444_UNORM, 2, 0, 0 },
+   };
+
+   for (uint32_t i = 0; i < ARRAY_SIZE(planar); i++) {
+      if (planar[i].format == format)
+         return &planar[i];
+   }
+   return NULL;
+}
+
 /* size 0 for a format that can't be copied on the host */
 static struct vkr_format_block
 vkr_format_get_block(VkFormat format, VkImageAspectFlags aspect)
@@ -85,6 +130,13 @@ vkr_format_get_block(VkFormat format, VkImageAspectFlags aspect)
       break;
    }
 
+   const struct vkr_planar_format *planar = vkr_format_get_planar(format);
+   if (planar) {
+      const bool two_components =
+         aspect == VK_IMAGE_ASPECT_PLANE_1_BIT && vkr_format_get_plane_count(format) == 2;
+      return (struct vkr_format_block){ planar->component_size << two_components, 1, 1 };
+   }
+
    for (uint32_t i = 0; i < ARRAY_SIZE(texels); i++) {
       if (format <= texels[i].last)
          return (struct vkr_format_block){ texels[i].size, 1, 1 };
@@ -115,18 +167,22 @@ vkr_image_region_fits(const struct vkr_image *img,
                       const VkOffset3D *offset,
                       const VkExtent3D *extent)
 {
-   if (!img || layers->mipLevel >= img->mip_levels || !layers->layerCount ||
-       layers->baseArrayLayer >= img->array_layers ||
-       (layers->layerCount != VK_REMAINING_ARRAY_LAYERS &&
-        !vkr_range_fits(layers->baseArrayLayer, layers->layerCount, img->array_layers)))
+   /* depth and stencil have a texel size each */
+   if (!vkr_image_layers_fit(img, layers) || util_bitcount(layers->aspectMask) != 1)
       return false;
+
+   uint32_t width = img->extent.width;
+   uint32_t height = img->extent.height;
+   const struct vkr_planar_format *planar = vkr_format_get_planar(img->format);
+   if (planar && layers->aspectMask != VK_IMAGE_ASPECT_PLANE_0_BIT) {
+      width >>= planar->chroma_width_shift;
+      height >>= planar->chroma_height_shift;
+   }
 
    return offset->x >= 0 && offset->y >= 0 && offset->z >= 0 && extent->width &&
           extent->height && extent->depth &&
-          vkr_range_fits(offset->x, extent->width,
-                         u_minify(img->extent.width, layers->mipLevel)) &&
-          vkr_range_fits(offset->y, extent->height,
-                         u_minify(img->extent.height, layers->mipLevel)) &&
+          vkr_range_fits(offset->x, extent->width, u_minify(width, layers->mipLevel)) &&
+          vkr_range_fits(offset->y, extent->height, u_minify(height, layers->mipLevel)) &&
           vkr_range_fits(offset->z, extent->depth,
                          u_minify(img->extent.depth, layers->mipLevel));
 }

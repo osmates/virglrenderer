@@ -126,6 +126,24 @@ vkr_descriptor_layout_arrays_fit(const struct vkr_physical_device *physical_dev,
    return true;
 }
 
+/* Drivers size the memory of pushed descriptors by the limit, without counting planes. */
+static bool
+vkr_descriptor_push_planes_fit(const struct vkr_physical_device *physical_dev,
+                               const VkDescriptorSetLayoutCreateInfo *info)
+{
+   if (!(info->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT))
+      return true;
+
+   uint64_t total = 0;
+   for (uint32_t i = 0; i < info->bindingCount; i++) {
+      const VkDescriptorSetLayoutBinding *binding = &info->pBindings[i];
+      const uint32_t types = vkr_descriptor_binding_types(physical_dev, binding, NULL, i);
+      total += (uint64_t)binding->descriptorCount *
+               vkr_descriptor_binding_planes(binding, types);
+   }
+   return total <= physical_dev->max_push_descriptors;
+}
+
 /* NULL where the driver would lay out less memory than writes to the set reach */
 static struct vkr_descriptor_layout *
 vkr_descriptor_layout_create(const struct vkr_physical_device *physical_dev,
@@ -369,6 +387,16 @@ vkr_dispatch_vkGetDescriptorSetLayoutSupport(
       return;
    }
 
+   if (!vkr_descriptor_push_planes_fit(dev->physical_device, args->pCreateInfo)) {
+      VkDescriptorSetVariableDescriptorCountLayoutSupport *variable = vkr_find_struct(
+         args->pSupport->pNext,
+         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT);
+      if (variable)
+         variable->maxVariableDescriptorCount = 0;
+      args->pSupport->supported = VK_FALSE;
+      return;
+   }
+
    vn_replace_vkGetDescriptorSetLayoutSupport_args_handle(args);
    vk->GetDescriptorSetLayoutSupport(args->device, args->pCreateInfo, args->pSupport);
 }
@@ -392,6 +420,11 @@ vkr_dispatch_vkCreateDescriptorSetLayout(
       vkr_descriptor_layout_create(dev->physical_device, args->pCreateInfo);
    if (!layout) {
       vkr_context_set_fatal(ctx);
+      return;
+   }
+   if (!vkr_descriptor_push_planes_fit(dev->physical_device, args->pCreateInfo)) {
+      vkr_descriptor_layout_unref(layout);
+      args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
       return;
    }
 

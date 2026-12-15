@@ -84,6 +84,22 @@ vkr_graphics_pipeline_is_library(const VkGraphicsPipelineCreateInfo *info)
    return flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR;
 }
 
+/* its own and those of its libraries */
+static VkShaderStageFlags
+vkr_graphics_pipeline_stages(const VkGraphicsPipelineCreateInfo *info)
+{
+   VkShaderStageFlags stages = 0;
+   for (uint32_t i = 0; i < info->stageCount; i++)
+      stages |= info->pStages[i].stage;
+
+   const VkPipelineLibraryCreateInfoKHR *libraries =
+      vkr_find_struct(info->pNext, VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR);
+   for (uint32_t i = 0; libraries && i < libraries->libraryCount; i++)
+      stages |= vkr_pipeline_from_handle(libraries->pLibraries[i])->stages;
+
+   return stages;
+}
+
 static bool
 vkr_graphics_pipeline_info_fits(const struct vkr_physical_device *physical_dev,
                                 const VkGraphicsPipelineCreateInfo *info)
@@ -148,6 +164,15 @@ vkr_graphics_pipeline_info_fits(const struct vkr_physical_device *physical_dev,
       if (!library || !library->graphics_library)
          return false;
    }
+
+   /* drivers have room for the stages of one kind of pipeline */
+   const VkShaderStageFlags mesh_stages =
+      VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
+   const VkShaderStageFlags all_stages = vkr_graphics_pipeline_stages(info);
+   if ((all_stages & mesh_stages) &&
+       (!physical_dev->EXT_mesh_shader ||
+        (all_stages & ~(mesh_stages | VK_SHADER_STAGE_FRAGMENT_BIT))))
+      return false;
 
    /* the driver writes one for every stage */
    const VkPipelineCreationFeedbackCreateInfo *feedback = vkr_find_struct(
@@ -342,14 +367,27 @@ vkr_dispatch_vkCreateGraphicsPipelines(struct vn_dispatch_context *dispatch,
       }
    }
 
-   if (vkr_graphics_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS)
+   /* the libraries are the driver's handles after the call */
+   VkShaderStageFlags *stages = calloc(args->createInfoCount, sizeof(*stages));
+   if (!stages && args->createInfoCount) {
+      args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
       return;
+   }
+   for (uint32_t i = 0; i < args->createInfoCount; i++)
+      stages[i] = vkr_graphics_pipeline_stages(&args->pCreateInfos[i]);
+
+   if (vkr_graphics_pipeline_create_array(ctx, args, &arr) < VK_SUCCESS) {
+      free(stages);
+      return;
+   }
 
    for (uint32_t i = 0; i < arr.count; i++) {
       struct vkr_pipeline *pipeline = arr.objects[i];
       pipeline->graphics_library =
          vkr_graphics_pipeline_is_library(&args->pCreateInfos[i]);
+      pipeline->stages = stages[i];
    }
+   free(stages);
 
    vkr_pipeline_add_array(ctx, dev, &arr, args->pPipelines);
 }
