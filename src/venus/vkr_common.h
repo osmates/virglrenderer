@@ -195,6 +195,12 @@ vkr_debug_init(void);
 void
 vkr_log(const char *fmt, ...);
 
+static inline bool
+vkr_range_fits(uint64_t first, uint64_t count, uint64_t size)
+{
+   return first <= size && count <= size - first;
+}
+
 static inline uint32_t
 vkr_api_version_cap_minor(uint32_t version, uint32_t cap)
 {
