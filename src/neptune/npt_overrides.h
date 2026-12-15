@@ -55,6 +55,7 @@ npt_override_ID3D12Device_CreateComputePipelineState(
 /* Map and Unmap refusals (npt_overrides_map.c). */
 extern struct npt_dispatch_id3d12resource_overrides
    npt_id3d12resource_overrides;
+extern struct npt_dispatch_idxgisurface_overrides npt_idxgisurface_overrides;
 HRESULT
 npt_override_ID3D11DeviceContext_Map(
    struct npt_dispatch_context *ctx,

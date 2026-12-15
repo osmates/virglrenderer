@@ -10,6 +10,7 @@
 
 #include "neptune-protocol/npt_protocol_host_id3d11devicecontext.h"
 #include "neptune-protocol/npt_protocol_host_id3d12resource.h"
+#include "neptune-protocol/npt_protocol_host_idxgisurface.h"
 
 HRESULT
 npt_override_ID3D11DeviceContext_Map(
@@ -47,4 +48,16 @@ reject_ID3D12Resource_Unmap(
 struct npt_dispatch_id3d12resource_overrides npt_id3d12resource_overrides = {
    .Map = reject_ID3D12Resource_Map,
    .Unmap = reject_ID3D12Resource_Unmap,
+};
+
+static HRESULT
+reject_IDXGISurface_Unmap(UNUSED struct npt_dispatch_context *ctx,
+                          UNUSED struct npt_command_IDXGISurface_Unmap *args,
+                          UNUSED PFN_IDXGISurface_Unmap original)
+{
+   return NPT_E_NOTIMPL;
+}
+
+struct npt_dispatch_idxgisurface_overrides npt_idxgisurface_overrides = {
+   .Unmap = reject_IDXGISurface_Unmap,
 };

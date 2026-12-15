@@ -555,6 +555,11 @@ test_map_calls_refused(void)
    struct fake buffer = context;
    struct fake resource = CHILD(child_vtbl, &device12,
                                 &NPT_IID_ID3D12DeviceChild);
+   struct fake surface = CHILD(child_vtbl, &device,
+                               &NPT_IID_IDXGIDeviceSubObject,
+                               &NPT_IID_IDXGISurface);
+   npt_context_register_object(ctx, ID, &surface,
+                               NPT_OBJECT_TYPE_IDXGISURFACE);
    npt_context_register_object(ctx, CONTEXT, &context,
                                NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
    npt_context_register_object(ctx, BUFFER, &buffer,
@@ -574,9 +579,11 @@ test_map_calls_refused(void)
    EXPECT(!takes(ctx, &resource, TEXTURE, COM(ID3D12Resource, Map), &map12));
    EXPECT(!takes(ctx, &resource, TEXTURE, COM(ID3D12Resource, Unmap),
                  &map12));
+   const struct args none = { 0 };
+   EXPECT(!takes(ctx, &surface, ID, COM(IDXGISurface, Unmap), &none));
 
    /* Refused, not malformed: the same objects still take other calls. */
-   const struct args none = { 0 };
+   EXPECT(takes(ctx, &surface, ID, COM(IDXGISurface, GetDesc), &none));
    EXPECT(takes(ctx, &context, CONTEXT,
                 COM(ID3D11DeviceContext, DrawInstancedIndirect), &unmap11));
    EXPECT(takes(ctx, &resource, TEXTURE,
