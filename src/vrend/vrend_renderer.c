@@ -8395,7 +8395,8 @@ struct vrend_context *vrend_create_context(int id, uint32_t nlen, const char *de
    grctx->shader_cfg.has_vs_viewport_index = has_feature(feat_vs_viewport_index);
 
    vrend_renderer_create_sub_ctx(grctx, 0);
-   vrend_renderer_set_sub_ctx(grctx, 0);
+   /* its GL context is current now, so the last context's commands need a switch */
+   vrend_hw_switch_context(grctx, true);
 
    int glver = get_glsl_version();
    if (glver < 0) {
