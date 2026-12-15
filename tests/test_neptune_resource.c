@@ -146,6 +146,12 @@ child11_get_device(void *self, ID3D11Device **out)
    *out = (ID3D11Device *)device;
 }
 
+static HRESULT NPT_STDMETHODCALLTYPE
+child12_get_device(void *self, const GUID *riid, void **out)
+{
+   return fake_qi(&devices[((struct fake *)self)->device], riid, out);
+}
+
 static void NPT_STDMETHODCALLTYPE
 res11_get_type(void *self, D3D11_RESOURCE_DIMENSION *out)
 {
@@ -215,6 +221,7 @@ ctx11_flush(void *self)
 static void *const res12_vtbl[] = {
    [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
    [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D12DeviceChild_GetDevice] = (void *)child12_get_device,
    [NPT_VTBL_ID3D12Resource_Map] = (void *)res12_map,
    [NPT_VTBL_ID3D12Resource_Unmap] = (void *)res12_unmap,
    [NPT_VTBL_ID3D12Resource_GetDesc] = (void *)res12_get_desc,
@@ -777,6 +784,11 @@ test_map_through_another_device(void)
                              NPT_MAP_RANGE_NULL, NPT_MAP_RANGE_NULL) !=
           NPT_S_OK);
    EXPECT(buf->maps == 0);
+
+   update(ctx, 21, 22, 4096, 4096, NULL);
+   EXPECT(buf->writes == 0);
+   update(ctx, 20, 22, 4096, 4096, NULL);
+   EXPECT(buf->writes == 1);
 
    EXPECT(map(ctx, 20, 22, access, 4096, 0, &mapped_size) == NPT_S_OK);
    EXPECT(unmap(ctx, 21, 22, 4096) != NPT_S_OK);

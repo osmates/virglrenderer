@@ -31,11 +31,13 @@
  * the other's path calls (ID3D12Resource::Map is slot 8, SetEvictionPriority
  * on an ID3D11Resource), so the resource is looked up as that family's. */
 static void *
-npt_resource_lookup(struct npt_context *ctx, uint64_t resource_id, bool d3d11)
+npt_resource_lookup(struct npt_context *ctx, uint64_t resource_id, bool d3d11,
+                    void **device)
 {
-   return npt_context_lookup_object(ctx, NULL, resource_id,
-                                    d3d11 ? NPT_OBJECT_TYPE_ID3D11RESOURCE
-                                          : NPT_OBJECT_TYPE_ID3D12RESOURCE);
+   return npt_context_lookup_object_device(
+      ctx, resource_id,
+      d3d11 ? NPT_OBJECT_TYPE_ID3D11RESOURCE : NPT_OBJECT_TYPE_ID3D12RESOURCE,
+      device);
 }
 
 /* True on the 1st, 2nd, 4th, 8th... refusal, so a guest repeating one
@@ -206,6 +208,27 @@ npt_update_read_extent(const struct npt_subresource_shape *shape,
    return true;
 }
 
+/* The context a call on a resource of `device` goes through, or NULL.  It
+ * must be one of the same device: the backend takes any, but only a device's
+ * own lock orders the calls that move its buffers' memory. */
+static void *
+npt_d3d11_resource_context(struct npt_context *ctx, uint64_t context_id,
+                           const void *device)
+{
+   void *context_device;
+   void *context = npt_context_lookup_object_device(
+      ctx, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT, &context_device);
+   if (!context)
+      return NULL;
+   if (!device || device != context_device) {
+      if (npt_resource_log_refusal())
+         npt_log("resource: context 0x%" PRIx64 " is not of the resource's "
+                 "device, refused", context_id);
+      return NULL;
+   }
+   return npt_context_hold_object(ctx, context) ? context : NULL;
+}
+
 void
 npt_resource_update(struct npt_context *ctx, uint64_t context_id,
                     uint64_t resource_id, uint32_t subresource,
@@ -218,7 +241,9 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
 {
    const bool d3d12 =
       npt_context_object_is(ctx, resource_id, NPT_OBJECT_TYPE_ID3D12RESOURCE);
-   void *resource = npt_resource_lookup(ctx, resource_id, !d3d12);
+   void *resource_device;
+   void *resource =
+      npt_resource_lookup(ctx, resource_id, !d3d12, &resource_device);
    if (!resource) {
       npt_log("resource_update: NULL resource");
       return;
@@ -292,14 +317,12 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
    const D3D11_BOX *box_arg = has_box ? &box : NULL;
 
    if (context_id) {
-      void *deferred = npt_context_lookup_object(
-         ctx, NULL, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+      void *deferred =
+         npt_d3d11_resource_context(ctx, context_id, resource_device);
       if (!deferred) {
          npt_log("resource_update: no context 0x%" PRIx64, context_id);
          return;
       }
-      if (!npt_context_hold_object(ctx, deferred))
-         return;
       PFN_ID3D11DeviceContext_UpdateSubresource update =
          NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext_UpdateSubresource,
                            npt_com_vtable(deferred),
@@ -471,45 +494,6 @@ npt_mapped_extent(const struct npt_subresource_shape *shape,
    return *out <= UINT32_MAX;
 }
 
-/* With a ref; NULL when there is none. */
-static void *
-npt_d3d11_child_device(void *child)
-{
-   ID3D11Device *device = NULL;
-   NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceChild_GetDevice, npt_com_vtable(child),
-                     NPT_VTBL_ID3D11DeviceChild_GetDevice)(child, &device);
-   return device;
-}
-
-/* The context a map of `resource` goes through, or NULL.  It must be one of
- * the resource's own device: the backend takes any, but only a device's own
- * lock orders the calls that move its buffers' memory. */
-static void *
-npt_d3d11_map_context(struct npt_context *ctx, uint64_t context_id,
-                      void *resource)
-{
-   void *imm_ctx = npt_context_lookup_object(
-      ctx, NULL, context_id, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
-   if (!imm_ctx)
-      return NULL;
-   void *device = npt_d3d11_child_device(resource);
-   void *context_device = npt_d3d11_child_device(imm_ctx);
-   const bool same = device && device == context_device;
-   if (device)
-      npt_com_release(device);
-   if (context_device)
-      npt_com_release(context_device);
-   if (!same) {
-      if (npt_resource_log_refusal())
-         npt_log("map: context 0x%" PRIx64 " is not of the resource's "
-                 "device, refused", context_id);
-      return NULL;
-   }
-   if (!npt_context_hold_object(ctx, imm_ctx))
-      return NULL;
-   return imm_ctx;
-}
-
 static void
 npt_resource_backend_unmap(void *imm_ctx, void *resource,
                            uint32_t subresource)
@@ -565,7 +549,9 @@ npt_resource_map_pinned(struct npt_context *ctx,
    *out_mapped_size = 0;
    *out_external_cookie = NPT_EXTERNAL_COOKIE_NONE;
 
-   void *resource = npt_resource_lookup(ctx, resource_id, context_id != 0);
+   void *device;
+   void *resource =
+      npt_resource_lookup(ctx, resource_id, context_id != 0, &device);
    if (!resource) {
       npt_log("map_resource: NULL resource");
       return NPT_E_INVALIDARG;
@@ -626,7 +612,7 @@ npt_resource_map_pinned(struct npt_context *ctx,
       }
       mapped.pData = pData;
    } else {
-      imm_ctx = npt_d3d11_map_context(ctx, context_id, resource);
+      imm_ctx = npt_d3d11_resource_context(ctx, context_id, device);
       if (!imm_ctx) {
          npt_log("map_resource: no context to map through");
          return NPT_E_FAIL;
@@ -792,7 +778,8 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
          npt_log("unmap_resource: access_flags path requires context_id");
          return NPT_E_FAIL;
       }
-      void *resource = npt_resource_lookup(ctx, resource_id, true);
+      void *device;
+      void *resource = npt_resource_lookup(ctx, resource_id, true, &device);
       if (!resource) {
          npt_log("unmap_resource: NULL resource");
          return NPT_E_INVALIDARG;
@@ -804,7 +791,7 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
          return NPT_E_INVALIDARG;
       }
 
-      void *imm_ctx = npt_d3d11_map_context(ctx, context_id, resource);
+      void *imm_ctx = npt_d3d11_resource_context(ctx, context_id, device);
       if (!imm_ctx) {
          npt_log("unmap_resource: no context to map through");
          return NPT_E_FAIL;
@@ -847,8 +834,9 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
    if (!npt_sync_map_take(ctx, resource_id, subresource, &entry))
       return NPT_E_FAIL;
 
-   void *resource = npt_context_lookup_object(ctx, NULL, resource_id,
-                                              NPT_OBJECT_TYPE_IUNKNOWN);
+   void *device;
+   void *resource = npt_context_lookup_object_device(
+      ctx, resource_id, NPT_OBJECT_TYPE_IUNKNOWN, &device);
    if (resource != entry.resource || entry.d3d11 != (context_id != 0)) {
       /* Released since the MAP, the id now names another object, or the
        * UNMAP names the other API family: the mapping ends with the
@@ -861,7 +849,7 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
 
    void *imm_ctx = NULL;
    if (context_id) {
-      imm_ctx = npt_d3d11_map_context(ctx, context_id, resource);
+      imm_ctx = npt_d3d11_resource_context(ctx, context_id, device);
       if (!imm_ctx) {
          npt_log("unmap_resource: no context to unmap through");
          npt_com_release(entry.resource);

@@ -213,9 +213,17 @@ fake_get_data(void *self, void *query, void *data, UINT size, UINT flags)
    return 0;
 }
 
+static void NPT_STDMETHODCALLTYPE
+fake_get_device(void *self, void **out)
+{
+   (void)self;
+   *out = NULL;
+}
+
 static void *const context_vtbl[] = {
    [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
    [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D11DeviceChild_GetDevice] = (void *)fake_get_device,
    [NPT_VTBL_ID3D11DeviceContext_GetType] = (void *)fake_get_type,
    [NPT_VTBL_ID3D11DeviceContext_GetData] = (void *)fake_get_data,
    [NPT_VTBL_ID3D11DeviceContext_Flush] = (void *)fake_flush,
@@ -224,6 +232,7 @@ static void *const context_vtbl[] = {
 static void *const fence_vtbl[] = {
    [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
    [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D11DeviceChild_GetDevice] = (void *)fake_get_device,
    [NPT_VTBL_ID3D11Fence_GetCompletedValue] =
       (void *)fake_get_completed_value,
 };

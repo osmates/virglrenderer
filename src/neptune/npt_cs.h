@@ -204,6 +204,7 @@ struct npt_cs_lookup_entry {
    void *host_ptr;
    /* The object's lock, filled by a lookup that serialises on it. */
    struct npt_object_lock *lock;
+   void *device;   /* npt_context_lookup_object_device */
    uint64_t gen;   /* the slot's npt_context.object_gen when filled */
    uint32_t type;
 };
@@ -233,6 +234,10 @@ struct npt_cs_decoder {
    uint64_t self_id;
    void *self_ptr;
    uint32_t self_type;
+   /* The object a COM call runs on and, once that is looked up, its device,
+    * which its arguments must share.  0 and NULL outside such a call. */
+   uint64_t call_id;
+   void *call_device;
    /* Left of the wait a command may spend on ids no ring has registered
     * yet, in ns. */
    uint64_t await_budget_ns;

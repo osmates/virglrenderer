@@ -632,6 +632,12 @@ npt_context_lookup_object(struct npt_context *ctx,
                           uint64_t id,
                           npt_object_type expected);
 
+/* The same without a decoder, and with the device the object belongs to:
+ * that device's IUnknown, only to compare, or NULL for none. */
+void *
+npt_context_lookup_object_device(struct npt_context *ctx, uint64_t id,
+                                 npt_object_type expected, void **device);
+
 /* COM_RELEASE coordination: drop one registration of the id and the
  * host-library ref it holds via IUnknown::Release; on the last one also
  * drop the feedback entry (if any) and unmap the object_table entry

@@ -271,6 +271,9 @@ struct npt_identity {
    uint64_t *ids;
    uint32_t count;
    uint32_t cap;
+   /* Asked of the host once (npt_identity_device_locked). */
+   void *device;
+   bool device_known;
    /* Made on first use (npt_serial.h), with the identity's ref. */
    struct npt_object_lock *lock;
    /* Uses of the lock that outlast the ids: an unregistered id whose host
@@ -391,6 +394,108 @@ npt_identity_lock_locked(struct npt_identity *ident)
    return ident->lock;
 }
 
+/* Bounded by NPT_OBJECT_TYPE_COUNT so a malformed parent table can't
+ * loop. */
+static bool
+npt_object_type_has_ancestor(npt_object_type t, npt_object_type target)
+{
+   for (uint32_t i = 0; i < (uint32_t)NPT_OBJECT_TYPE_COUNT; i++) {
+      if (t == target)
+         return true;
+      if (t == 0 || t >= NPT_OBJECT_TYPE_COUNT)
+         return false;
+      t = npt_object_type_parent[t];
+   }
+   return false;
+}
+
+/* `obj` is a `type`: a device child, a device sub-object or a device. */
+static void *
+npt_object_device_as(void *obj, npt_object_type type)
+{
+   void *device = NULL;
+   switch (type) {
+   case NPT_OBJECT_TYPE_ID3D11DEVICECHILD: {
+      PFN_ID3D11DeviceChild_GetDevice get = NPT_COM_VTBL_FUNC(
+         PFN_ID3D11DeviceChild_GetDevice, npt_com_vtable(obj),
+         NPT_VTBL_ID3D11DeviceChild_GetDevice);
+      get(obj, (ID3D11Device **)&device);
+      break;
+   }
+   case NPT_OBJECT_TYPE_ID3D12DEVICECHILD: {
+      PFN_ID3D12DeviceChild_GetDevice get = NPT_COM_VTBL_FUNC(
+         PFN_ID3D12DeviceChild_GetDevice, npt_com_vtable(obj),
+         NPT_VTBL_ID3D12DeviceChild_GetDevice);
+      if (NPT_FAILED(get(obj, &NPT_IID_ID3D12Device, &device)))
+         device = NULL;
+      break;
+   }
+   case NPT_OBJECT_TYPE_IDXGIDEVICESUBOBJECT: {
+      PFN_IDXGIDeviceSubObject_GetDevice get = NPT_COM_VTBL_FUNC(
+         PFN_IDXGIDeviceSubObject_GetDevice, npt_com_vtable(obj),
+         NPT_VTBL_IDXGIDeviceSubObject_GetDevice);
+      if (NPT_FAILED(get(obj, &NPT_IID_IUnknown, &device)))
+         device = NULL;
+      break;
+   }
+   default:
+      return npt_object_identity_of(obj);
+   }
+   if (!device)
+      return NULL;
+   void *identity = npt_object_identity_of(device);
+   npt_com_release(device);
+   return identity;
+}
+
+/* The device `obj` belongs to, as that device's IUnknown: itself for a
+ * device, and NULL for what belongs to none, such as a factory, an adapter,
+ * an output or a blob.  Only to compare: the caller gets no ref, but an
+ * object keeps its device alive. */
+static void *
+npt_object_device_of(void *obj, npt_object_type type)
+{
+   static const npt_object_type kinds[] = {
+      NPT_OBJECT_TYPE_ID3D11DEVICECHILD, NPT_OBJECT_TYPE_ID3D12DEVICECHILD,
+      NPT_OBJECT_TYPE_IDXGIDEVICESUBOBJECT, NPT_OBJECT_TYPE_ID3D11DEVICE,
+      NPT_OBJECT_TYPE_ID3D12DEVICE, NPT_OBJECT_TYPE_IDXGIDEVICE,
+   };
+   static const npt_object_type none[] = {
+      NPT_OBJECT_TYPE_IDXGIFACTORY, NPT_OBJECT_TYPE_IDXGIADAPTER,
+      NPT_OBJECT_TYPE_IDXGIOUTPUT, NPT_OBJECT_TYPE_ID3D10BLOB,
+   };
+   for (uint32_t i = 0; i < ARRAY_SIZE(kinds); i++)
+      if (npt_object_type_has_ancestor(type, kinds[i]))
+         return npt_object_device_as(obj, kinds[i]);
+   for (uint32_t i = 0; i < ARRAY_SIZE(none); i++)
+      if (npt_object_type_has_ancestor(type, none[i]))
+         return NULL;
+
+   /* IUnknown, or an interface that doesn't say. */
+   for (uint32_t i = 0; i < ARRAY_SIZE(kinds); i++) {
+      void *as = NULL;
+      if (NPT_FAILED(npt_com_query_interface(
+             obj, npt_iid_from_object_type(kinds[i]), &as)) || !as)
+         continue;
+      void *device = npt_object_device_as(as, kinds[i]);
+      npt_com_release(as);
+      return device;
+   }
+   return NULL;
+}
+
+/* Caller holds object_mutex.  `e` is one of the identity's ids. */
+static void *
+npt_identity_device_locked(struct npt_identity *ident,
+                           const struct npt_object *e)
+{
+   if (!ident->device_known) {
+      ident->device = npt_object_device_of(e->host_ptr, e->type);
+      ident->device_known = true;
+   }
+   return ident->device;
+}
+
 static uint64_t
 npt_identity_primary_locked(struct npt_context *ctx, const struct npt_object *e)
 {
@@ -417,21 +522,6 @@ npt_object_type_depth(npt_object_type t)
       depth++;
    }
    return depth;
-}
-
-/* Bounded by NPT_OBJECT_TYPE_COUNT so a malformed parent table can't
- * loop. */
-static bool
-npt_object_type_has_ancestor(npt_object_type t, npt_object_type target)
-{
-   for (uint32_t i = 0; i < (uint32_t)NPT_OBJECT_TYPE_COUNT; i++) {
-      if (t == target)
-         return true;
-      if (t == 0 || t >= NPT_OBJECT_TYPE_COUNT)
-         return false;
-      t = npt_object_type_parent[t];
-   }
-   return false;
 }
 
 static inline uint32_t
@@ -950,6 +1040,13 @@ npt_context_object_is(struct npt_context *ctx, uint64_t id,
    return serves;
 }
 
+struct npt_found_object {
+   void *device;
+   /* Only when asked for. */
+   struct npt_object_lock *lock;
+   npt_object_type type;
+};
+
 /* On a non-permissive failure of a nonzero id, sets *miss and leaves
  * the error policy to the caller: npt_context_lookup_object goes
  * decoder-fatal, npt_cs_handle_lookup records a decoder-private miss
@@ -960,9 +1057,10 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
                                uint64_t id,
                                npt_object_type expected,
                                bool *miss,
-                               struct npt_object_lock **lock,
-                               npt_object_type *type)
+                               bool want_lock,
+                               struct npt_found_object *found)
 {
+   *found = (struct npt_found_object){ 0 };
    if (!id)
       return NULL;
 
@@ -981,13 +1079,12 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
       if (likely(ce->id == id && ce->gen == gen &&
                  npt_object_type_satisfies((npt_object_type)ce->type,
                                            expected) &&
-                 (!lock || ce->lock))) {
+                 (!want_lock || ce->lock))) {
          if (npt_profile_enabled())
             npt_profile_record_lookup(0, false, 0);
-         if (lock)
-            *lock = ce->lock;
-         if (type)
-            *type = (npt_object_type)ce->type;
+         found->lock = ce->lock;
+         found->device = ce->device;
+         found->type = (npt_object_type)ce->type;
          return ce->host_ptr;
       }
    }
@@ -1012,27 +1109,27 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
    if (failed_create)
       obj = NULL;
    const bool serves = obj && npt_object_serves_locked(ctx, obj, expected);
-   const npt_object_type actual = obj ? obj->type : (npt_object_type)0;
    void *host_ptr = obj ? obj->host_ptr : NULL;
-   struct npt_object_lock *obj_lock = NULL;
-   if (lock && obj && obj->identity) {
+   if (obj) {
+      found->type = obj->type;
       struct npt_identity *ident =
-         npt_identity_find_locked(ctx, obj->identity);
-      obj_lock = ident ? npt_identity_lock_locked(ident) : NULL;
+         obj->identity ? npt_identity_find_locked(ctx, obj->identity) : NULL;
+      if (ident) {
+         found->device = npt_identity_device_locked(ident, obj);
+         if (want_lock)
+            found->lock = npt_identity_lock_locked(ident);
+      }
    }
    mtx_unlock(&ctx->object_mutex);
-   if (lock)
-      *lock = obj_lock;
-   if (type)
-      *type = actual;
    if (obj && ce) {
       /* Stamp the generation read before the table lookup: an unregister
        * that raced it bumps past this value and the entry reads stale. */
       ce->id = id;
       ce->host_ptr = host_ptr;
-      ce->lock = obj_lock;
+      ce->lock = found->lock;
+      ce->device = found->device;
       ce->gen = gen;
-      ce->type = (uint32_t)actual;
+      ce->type = (uint32_t)found->type;
    }
    if (npt_profile_enabled()) {
       /* cmd_type=0: per-method attribution happens at the ring loop. */
@@ -1042,12 +1139,12 @@ npt_context_lookup_object_impl(struct npt_context *ctx,
    if (likely(serves))
       return host_ptr;
 
-   if (lock) {
+   if (want_lock) {
       /* Asked for the lock alone; the dispatch that follows reports. */
    } else if (obj) {
       npt_log("object table: id 0x%016" PRIx64 " type mismatch "
               "(expected %u, registered %u)", id,
-              (unsigned)expected, (unsigned)actual);
+              (unsigned)expected, (unsigned)found->type);
    } else if (failed_create) {
       /* Reported once, at registration. */
    } else if (!permissive) {
@@ -1066,10 +1163,23 @@ npt_context_lookup_object(struct npt_context *ctx,
                           npt_object_type expected)
 {
    bool miss = false;
+   struct npt_found_object found;
    void *obj = npt_context_lookup_object_impl(ctx, dec, id, expected, &miss,
-                                              NULL, NULL);
+                                              false, &found);
    if (miss && dec)
       npt_cs_decoder_set_fatal(dec);
+   return obj;
+}
+
+void *
+npt_context_lookup_object_device(struct npt_context *ctx, uint64_t id,
+                                 npt_object_type expected, void **device)
+{
+   bool miss = false;
+   struct npt_found_object found;
+   void *obj = npt_context_lookup_object_impl(ctx, NULL, id, expected, &miss,
+                                              false, &found);
+   *device = obj ? found.device : NULL;
    return obj;
 }
 
@@ -1225,8 +1335,20 @@ npt_cs_handle_lookup(struct npt_dispatch_context *dispatch,
    }
    struct npt_context *ctx = npt_context_from_dispatch(dispatch);
    bool miss = false;
+   struct npt_found_object found;
    void *obj = npt_context_lookup_object_impl(ctx, dec, id, type, &miss,
-                                              NULL, NULL);
+                                              false, &found);
+   if (dec && obj) {
+      if (id == dec->call_id) {
+         dec->call_device = found.device;
+      } else if (unlikely(found.device != dec->call_device) &&
+                 found.device && dec->call_device) {
+         npt_log("object table: id 0x%016" PRIx64 " is of another device "
+                 "than the object called", id);
+         miss = true;
+         obj = NULL;
+      }
+   }
    if (miss)
       npt_cs_decoder_note_handle_miss(dec);
    return obj;
@@ -1655,13 +1777,14 @@ npt_context_hold_self(struct npt_context *ctx, struct npt_cs_decoder *dec,
    if (!hdr->object_id || !npt_interface_serialized(iface, &list))
       return;
    bool miss = false;
-   struct npt_object_lock *lock = NULL;
-   npt_object_type type = 0;
+   struct npt_found_object found;
    void *self = npt_context_lookup_object_impl(
-      ctx, dec, hdr->object_id, (npt_object_type)iface, &miss, &lock, &type);
+      ctx, dec, hdr->object_id, (npt_object_type)iface, &miss, true, &found);
+   struct npt_object_lock *lock = found.lock;
    dec->self_id = hdr->object_id;
    dec->self_ptr = NULL;
-   dec->self_type = (uint32_t)type;
+   dec->self_type = (uint32_t)found.type;
+   dec->call_device = found.device;
    if (!self)
       return;
    if (!lock || !(list ? npt_lockset_add_list(&dec->lockset, lock)
@@ -2290,13 +2413,17 @@ npt_context_dispatch_locked(struct npt_context *ctx,
       /* A matched transport handler may still set fatal; the common
        * tail check catches that. */
    } else {
-      if (group == 255)
+      if (group == 255) {
+         dec->call_id = peek.object_id;
          npt_context_hold_self(ctx, dec, &peek);
+      }
       /* Generated dispatcher reads its own header. */
       npt_dispatch_command(dispatch);
       dec->self_id = 0;
       dec->self_ptr = NULL;
       dec->self_type = 0;
+      dec->call_id = 0;
+      dec->call_device = NULL;
       /* Event handles the decode substituted stay pinned for the
        * duration of the call they were passed to. */
       npt_event_unpin_dispatched(ctx);

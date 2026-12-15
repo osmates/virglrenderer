@@ -78,6 +78,13 @@ struct fake {
    bool unprotected;
    /* A device's immediate context. */
    struct fake *immediate;
+   /* Its device, when not the one all others share. */
+   struct fake *device;
+   /* Its ID3D11Multithread, at a pointer of its own. */
+   struct fake_mt {
+      void *const *vtbl;
+      struct fake *of;
+   } mt;
    _Atomic uint64_t value;
    atomic_int private_interfaces;
    /* A device's last CreateCommandList. */
@@ -109,9 +116,12 @@ leave(struct fake *f)
 static HRESULT NPT_STDMETHODCALLTYPE
 fake_qi(void *self, const GUID *riid, void **out)
 {
-   (void)riid;
-   atomic_fetch_add(&((struct fake *)self)->refs, 1);
-   *out = self;
+   struct fake *f = self;
+   atomic_fetch_add(&f->refs, 1);
+   if (!memcmp(riid, &NPT_IID_ID3D11Multithread, sizeof(*riid)))
+      *out = &f->mt;
+   else
+      *out = self;
    return 0;
 }
 
@@ -219,16 +229,63 @@ ctx11_flush(void *self)
    leave(self);
 }
 
+static HRESULT NPT_STDMETHODCALLTYPE
+mt_qi(void *self, const GUID *riid, void **out)
+{
+   return npt_com_query_interface(((struct fake_mt *)self)->of, riid, out);
+}
+
+static uint32_t NPT_STDMETHODCALLTYPE
+mt_add_ref(void *self)
+{
+   return fake_add_ref(((struct fake_mt *)self)->of);
+}
+
+static uint32_t NPT_STDMETHODCALLTYPE
+mt_release(void *self)
+{
+   return fake_release(((struct fake_mt *)self)->of);
+}
+
 static void NPT_STDMETHODCALLTYPE
 mt_enter_leave(void *self)
 {
-   atomic_fetch_add(&((struct fake *)self)->host_enters, 1);
+   atomic_fetch_add(&((struct fake_mt *)self)->of->host_enters, 1);
 }
 
 static BOOL NPT_STDMETHODCALLTYPE
 mt_get_protected(void *self)
 {
-   return !((struct fake *)self)->unprotected;
+   return !((struct fake_mt *)self)->of->unprotected;
+}
+
+static void *const mt_vtbl[] = {
+   [0] = (void *)mt_qi, [1] = (void *)mt_add_ref, [2] = (void *)mt_release,
+   [NPT_VTBL_ID3D11Multithread_Enter] = (void *)mt_enter_leave,
+   [NPT_VTBL_ID3D11Multithread_Leave] = (void *)mt_enter_leave,
+   [NPT_VTBL_ID3D11Multithread_GetMultithreadProtected] =
+      (void *)mt_get_protected,
+};
+
+static void *const any_vtbl[] = {
+   [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
+   [2] = (void *)fake_release,
+};
+static struct fake any_device = { .vtbl = any_vtbl, .refs = 1 };
+
+static void NPT_STDMETHODCALLTYPE
+child11_get_device(void *self, void **out)
+{
+   struct fake *device = ((struct fake *)self)->device;
+   *out = device ? device : &any_device;
+   fake_add_ref(*out);
+}
+
+static HRESULT NPT_STDMETHODCALLTYPE
+child12_get_device(void *self, const GUID *riid, void **out)
+{
+   struct fake *device = ((struct fake *)self)->device;
+   return fake_qi(device ? device : &any_device, riid, out);
 }
 
 static void NPT_STDMETHODCALLTYPE
@@ -261,6 +318,7 @@ tex11_get_desc(void *self, D3D11_TEXTURE2D_DESC *out)
 static void *const list_vtbl[] = {
    [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
    [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D12DeviceChild_GetDevice] = (void *)child12_get_device,
    [NPT_VTBL_ID3D12GraphicsCommandList_Close] = (void *)list_close,
    [NPT_VTBL_ID3D12GraphicsCommandList_Reset] = (void *)list_reset,
    [NPT_VTBL_ID3D12GraphicsCommandList_ExecuteBundle] =
@@ -304,6 +362,7 @@ fence_set_event(void *self, UINT64 value, HANDLE event)
 static void *const fence_vtbl[] = {
    [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
    [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D12DeviceChild_GetDevice] = (void *)child12_get_device,
    [NPT_VTBL_ID3D12Fence_GetCompletedValue] = (void *)fence_get_value,
    [NPT_VTBL_ID3D12Fence_SetEventOnCompletion] = (void *)fence_set_event,
 };
@@ -317,23 +376,21 @@ static void *const device_vtbl[] = {
 static void *const allocator_vtbl[] = {
    [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
    [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D12DeviceChild_GetDevice] = (void *)child12_get_device,
    [NPT_VTBL_ID3D12CommandAllocator_Reset] = (void *)allocator_reset,
 };
 
 static void *const queue_vtbl[] = {
    [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
    [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D12DeviceChild_GetDevice] = (void *)child12_get_device,
    [NPT_VTBL_ID3D12CommandQueue_ExecuteCommandLists] = (void *)queue_execute,
 };
 
-/* The immediate context, which also answers as its ID3D11Multithread. */
 static void *const ctx11_vtbl[] = {
    [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
    [2] = (void *)fake_release,
-   [NPT_VTBL_ID3D11Multithread_Enter] = (void *)mt_enter_leave,
-   [NPT_VTBL_ID3D11Multithread_Leave] = (void *)mt_enter_leave,
-   [NPT_VTBL_ID3D11Multithread_GetMultithreadProtected] =
-      (void *)mt_get_protected,
+   [NPT_VTBL_ID3D11DeviceChild_GetDevice] = (void *)child11_get_device,
    [NPT_VTBL_ID3D11DeviceContext_UpdateSubresource] = (void *)ctx11_update,
    [NPT_VTBL_ID3D11DeviceContext_Flush] = (void *)ctx11_flush,
 };
@@ -341,7 +398,10 @@ static void *const ctx11_vtbl[] = {
 static HRESULT NPT_STDMETHODCALLTYPE
 device11_qi(void *self, const GUID *riid, void **out)
 {
-   if (!memcmp(riid, &NPT_IID_ID3D11DeviceContext, sizeof(*riid))) {
+   if (!memcmp(riid, &NPT_IID_ID3D11DeviceContext, sizeof(*riid)) ||
+       !memcmp(riid, &NPT_IID_ID3D11DeviceChild, sizeof(*riid)) ||
+       !memcmp(riid, &NPT_IID_ID3D12DeviceChild, sizeof(*riid)) ||
+       !memcmp(riid, &NPT_IID_IDXGIDeviceSubObject, sizeof(*riid))) {
       *out = NULL;
       return NPT_E_NOINTERFACE;
    }
@@ -356,14 +416,9 @@ device11_get_context(void *self, void **out)
    *out = dc;
 }
 
-/* A D3D11 device, which also answers as its ID3D11Multithread. */
 static void *const device11_vtbl[] = {
    [0] = (void *)device11_qi, [1] = (void *)fake_add_ref,
    [2] = (void *)fake_release,
-   [NPT_VTBL_ID3D11Multithread_Enter] = (void *)mt_enter_leave,
-   [NPT_VTBL_ID3D11Multithread_Leave] = (void *)mt_enter_leave,
-   [NPT_VTBL_ID3D11Multithread_GetMultithreadProtected] =
-      (void *)mt_get_protected,
    [NPT_VTBL_ID3D11Device_GetImmediateContext] = (void *)device11_get_context,
 };
 
@@ -379,6 +434,7 @@ set_private_interface(void *self, const GUID *guid, void *iface)
 static void *const private_vtbl[] = {
    [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
    [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D11DeviceChild_GetDevice] = (void *)child11_get_device,
    [NPT_VTBL_IDXGIObject_SetPrivateDataInterface] =
       (void *)set_private_interface,
    [NPT_VTBL_ID3D11DeviceChild_SetPrivateDataInterface] =
@@ -394,6 +450,7 @@ static void *const private_vtbl[] = {
 static void *const tex11_vtbl[] = {
    [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
    [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D11DeviceChild_GetDevice] = (void *)child11_get_device,
    [NPT_VTBL_ID3D11Resource_GetType] = (void *)res11_get_type,
    [NPT_VTBL_ID3D11Texture2D_GetDesc] = (void *)tex11_get_desc,
 };
@@ -404,6 +461,7 @@ fake_new(void *const *vtbl)
 {
    struct fake *f = calloc(1, sizeof(*f));
    f->vtbl = vtbl;
+   f->mt = (struct fake_mt){ mt_vtbl, f };
    atomic_init(&f->refs, 1);
    return f;
 }
@@ -1317,6 +1375,7 @@ test_created_list_holds_allocator(void)
    EXPECT(ctx);
    struct fake *device = fake_new(device_vtbl);
    struct fake *allocator = fake_new(allocator_vtbl);
+   allocator->device = device;
    npt_context_register_object(ctx, ID_DEVICE, device,
                                NPT_OBJECT_TYPE_ID3D12DEVICE);
    add_allocator(ctx, ID_ALLOCATOR, allocator);
@@ -1354,7 +1413,8 @@ add_device11(struct npt_context *ctx, uint64_t multithread_id)
 {
    struct fake *device = fake_new(device11_vtbl);
    device->immediate = fake_new(ctx11_vtbl);
-   npt_context_register_object(ctx, multithread_id, device,
+   device->immediate->device = device;
+   npt_context_register_object(ctx, multithread_id, &device->mt,
                                NPT_OBJECT_TYPE_ID3D11MULTITHREAD);
    return device;
 }
@@ -1394,7 +1454,7 @@ test_enter_outlives_ids(void)
    atomic_fetch_add(&dc->refs, 1);
    npt_context_register_object(ctx, ID_CTX11 + 1, dc,
                                NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
-   npt_context_register_object(ctx, ID_MT + 1, device,
+   npt_context_register_object(ctx, ID_MT + 1, &device->mt,
                                NPT_OBJECT_TYPE_ID3D11MULTITHREAD);
 
    call_ctx11_flush(&b.stream, ID_CTX11 + 1);
@@ -1535,7 +1595,7 @@ test_multithread_enter_holds_context(void)
    struct fake *dc = fake_new(ctx11_vtbl);
    npt_context_register_object(ctx, ID_CTX11, dc,
                                NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
-   npt_context_register_object(ctx, ID_MT, dc,
+   npt_context_register_object(ctx, ID_MT, &dc->mt,
                                NPT_OBJECT_TYPE_ID3D11MULTITHREAD);
 
    struct ring a, b;

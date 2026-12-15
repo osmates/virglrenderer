@@ -74,8 +74,17 @@ fake_release(void *self)
    return atomic_fetch_sub(&((struct fake_obj *)self)->refs, 1) - 1;
 }
 
+/* Its own device. */
+static HRESULT NPT_STDMETHODCALLTYPE
+fake_get_device(void *self, const GUID *riid, void **out)
+{
+   return fake_qi(self, riid, out);
+}
+
 static void *const fake_vtbl[] = {
-   (void *)fake_qi, (void *)fake_add_ref, (void *)fake_release,
+   [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
+   [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D12DeviceChild_GetDevice] = (void *)fake_get_device,
 };
 
 static void
