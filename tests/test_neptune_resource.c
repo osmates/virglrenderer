@@ -427,6 +427,34 @@ test_update_d3d11_bc_mip_box(void)
 }
 
 static int
+test_update_d3d11_packed_422(void)
+{
+   struct npt_context *ctx = make_context();
+   EXPECT(ctx);
+   struct fake *dc = fake_new(ctx11_vtbl, 0);
+   struct fake *tex = texture11(8, 4, 68, 0);
+   npt_context_register_object(ctx, 20, dc, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+   npt_context_register_object(ctx, 21, tex, NPT_OBJECT_TYPE_ID3D11TEXTURE2D);
+
+   /* Two bytes a texel, in pairs: 8x4 is four rows of 16 bytes. */
+   update(ctx, 20, 21, 16, 63, NULL);
+   EXPECT(tex->writes == 0);
+   update(ctx, 20, 21, 16, 64, NULL);
+   EXPECT(tex->writes == 1);
+   /* A 3-texel box reads two pairs. */
+   const D3D11_BOX odd = { 4, 3, 0, 7, 4, 1 };
+   update(ctx, 20, 21, 8, 7, &odd);
+   EXPECT(tex->writes == 1);
+   update(ctx, 20, 21, 8, 8, &odd);
+   EXPECT(tex->writes == 2);
+
+   npt_context_destroy(ctx);
+   fake_free(tex);
+   fake_free(dc);
+   return 1;
+}
+
+static int
 test_update_d3d11_buffer_box(void)
 {
    struct npt_context *ctx = make_context();
@@ -615,6 +643,7 @@ main(void)
    RUN_TEST(test_update_inverted_box);
    RUN_TEST(test_update_d3d11_payload_covers_box);
    RUN_TEST(test_update_d3d11_bc_mip_box);
+   RUN_TEST(test_update_d3d11_packed_422);
    RUN_TEST(test_update_d3d11_buffer_box);
    RUN_TEST(test_update_box_outside_subresource);
    RUN_TEST(test_map_d3d12_buffer_bounded_by_width);

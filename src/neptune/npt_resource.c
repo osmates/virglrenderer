@@ -185,16 +185,13 @@ npt_update_box_limit(const struct npt_subresource_shape *shape,
 /* How far past the payload's start the backend reads for this update, or
  * false when it cannot be bounded or the box leaves the subresource. */
 static bool
-npt_update_read_extent(const struct npt_subresource_shape *shape, bool d3d11,
+npt_update_read_extent(const struct npt_subresource_shape *shape,
                        uint32_t row_pitch, uint32_t depth_pitch,
                        const D3D11_BOX *box, uint64_t *out)
 {
    struct npt_block_layout l = { 1, 1, 1 };
    if (!shape->buffer && !npt_dxgi_block_layout(shape->format, &l))
       return false;
-   /* DXMT's D3D11 upload takes these two at four bytes a texel. */
-   if (d3d11 && (shape->format == 68 || shape->format == 69))
-      l = (struct npt_block_layout){ 4, 1, 1 };
    D3D11_BOX limit;
    npt_update_box_limit(shape, &l, &limit);
    if (box && (box->right > limit.right || box->bottom > limit.bottom ||
@@ -247,7 +244,7 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
    const bool known =
       (d3d12 ? npt_d3d12_subresource_shape(resource, subresource, &shape)
              : npt_d3d11_subresource_shape(resource, subresource, &shape)) &&
-      npt_update_read_extent(&shape, !d3d12, row_pitch, depth_pitch,
+      npt_update_read_extent(&shape, row_pitch, depth_pitch,
                              has_box ? &box : NULL, &extent);
    if (!known || extent > byte_size) {
       if (npt_resource_log_refusal())
