@@ -15,9 +15,13 @@
  * retake every list's allocator is read again, as another ring may have
  * moved a list while it was dropped.
  *
- * ID3D11Multithread::Enter keeps its context's lock past the command until
- * the same ring's Leave.  No command that waits for a context lock holds
- * another lock, so a ring that entered may still take others.
+ * ID3D11Multithread::Enter gives a ring an object past the command, until
+ * its Leave.  That is the lock's `owner`, not its mutex, which no thread
+ * holds between commands: any thread can end it, and a ring that meets
+ * another's drops every lock it holds and waits for it to go.  Two rings
+ * that enter two objects crosswise wait for each other, as two threads of
+ * the app would; the wait ends when the ring stops or its context fails
+ * (npt_lockset.abandoned), which refuses the command.
  */
 
 #ifndef NPT_SERIAL_H
@@ -29,9 +33,15 @@
 
 #include "c11/threads.h"
 
+struct npt_context;
+struct npt_lockset;
+
 struct npt_object_lock {
    mtx_t mutex;
    _Atomic uint32_t refs;
+   /* The set that entered the object, under `mutex`; `left` when it goes. */
+   const struct npt_lockset *owner;
+   cnd_t left;
    /* A command list's allocator, with a ref; read and written under
     * `mutex`. */
    struct npt_object_lock *allocator;
@@ -49,11 +59,17 @@ struct npt_lockset {
    struct npt_object_lock **lists;
    uint32_t list_count;
    uint32_t list_cap;
-   struct {
+   /* `object` is what Enter named; the caller keeps it and its lock. */
+   struct npt_entered {
       struct npt_object_lock *lock;
+      void *object;
       uint32_t depth;
    } entered[NPT_LOCKSET_MAX_ENTERED];
    uint32_t entered_count;
+   /* Asked while waiting for an object another set entered, with how long
+    * it has been: true gives up.  NULL waits on. */
+   bool (*abandoned)(struct npt_context *ctx, uint64_t waited_ns);
+   struct npt_context *ctx;
 };
 
 struct npt_object_lock *
@@ -84,7 +100,8 @@ npt_lockset_holds(const struct npt_lockset *set,
                   const struct npt_object_lock *lock);
 
 /* Takes `lock` for the rest of the command.  False when the set could not
- * grow to hold it: the command must not run. */
+ * grow, or gave up on another set's Enter and now holds nothing: the
+ * command must not run. */
 bool
 npt_lockset_add(struct npt_lockset *set, struct npt_object_lock *lock);
 
@@ -93,23 +110,23 @@ npt_lockset_add(struct npt_lockset *set, struct npt_object_lock *lock);
 bool
 npt_lockset_add_list(struct npt_lockset *set, struct npt_object_lock *list);
 
-/* Keeps `lock`, held for this command or entered, until a matching
- * npt_lockset_leave; the first enter takes a ref.  False when the set has
- * no room for it. */
+/* Takes `lock` for a caller outside the set, unless it is held or entered. */
 bool
-npt_lockset_enter(struct npt_lockset *set, struct npt_object_lock *lock);
+npt_object_lock_try(struct npt_object_lock *lock);
 
-/* Ends one npt_lockset_enter of `lock`, unlocking it after the last, when
- * *last is set and the caller drops the ref.  False, with nothing done,
- * when this set has not entered it. */
+/* This set's entry for `object`, or NULL. */
+struct npt_entered *
+npt_lockset_entered(struct npt_lockset *set, const void *object);
+
+/* Keeps `object`, whose lock is held for this command, until
+ * npt_lockset_leave.  False when the set has no room for it. */
 bool
-npt_lockset_leave(struct npt_lockset *set, struct npt_object_lock *lock,
-                  bool *last);
+npt_lockset_enter(struct npt_lockset *set, struct npt_object_lock *lock,
+                  void *object);
 
-/* Unlocks every entered lock into `out` (NPT_LOCKSET_MAX_ENTERED), whose
- * refs pass to the caller; returns how many. */
-uint32_t
-npt_lockset_leave_all(struct npt_lockset *set, struct npt_object_lock **out);
+/* Ends an entry, whatever its depth. */
+void
+npt_lockset_leave(struct npt_lockset *set, struct npt_entered *entered);
 
 /* Drops every lock held for the command.  A command holds none while the
  * commands of an EXECUTE_COMMAND_STREAM it carries are dispatched. */

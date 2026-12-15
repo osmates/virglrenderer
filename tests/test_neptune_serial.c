@@ -5,8 +5,8 @@
  * Two rings on one object: a command list, the allocator a list records
  * into, or a D3D11 context runs one method at a time, and a release on
  * one ring waits for a call on another.  Each thread stands in for a ring
- * with its own decoder; the objects are fakes that count overlapping
- * calls.
+ * with its own decoder, but where a ring's end matters it is a live one;
+ * the objects are fakes that count overlapping calls.
  */
 
 #include "config.h"
@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include "neptune/npt_context.h"
+#include "neptune/npt_ring.h"
 #include "neptune/neptune-protocol/npt_protocol_transport.h"
 
 static int tests_run = 0;
@@ -67,12 +68,16 @@ struct fake {
    D3D11_TEXTURE2D_DESC tex11;
    /* How long a method on it takes, when not call_us. */
    int hold_us;
-   /* The thread inside ID3D11Multithread::Enter, as the host library
-    * keeps it, and the calls that met it from another thread. */
-   _Atomic(uintptr_t) entered_by;
-   int entered_depth;
-   atomic_int foreign_calls;
-   atomic_int foreign_leaves;
+   /* The threads its context calls came from, in order. */
+   uintptr_t callers[1024];
+   /* ID3D11Multithread::Enter and Leave reaching the host library, whose
+    * lock belongs to a thread. */
+   atomic_int host_enters;
+   bool unprotected;
+   /* A device's immediate context. */
+   struct fake *immediate;
+   _Atomic uint64_t value;
+   atomic_int private_interfaces;
    /* A device's last CreateCommandList. */
    struct fake *created;
 };
@@ -83,22 +88,6 @@ pause_call(const struct fake *f)
    const int us = f && f->hold_us ? f->hold_us : call_us;
    if (us)
       usleep(us);
-}
-
-static uintptr_t
-self_thread(void)
-{
-   return (uintptr_t)pthread_self();
-}
-
-/* A context call made while another thread is inside Enter: the host
- * library would wait in it holding the context. */
-static void
-check_entered(struct fake *f)
-{
-   const uintptr_t by = atomic_load(&f->entered_by);
-   if (by && by != self_thread())
-      atomic_fetch_add(&f->foreign_calls, 1);
 }
 
 static void
@@ -216,38 +205,23 @@ queue_execute(void *self, UINT count, void *const *lists)
 static void NPT_STDMETHODCALLTYPE
 ctx11_flush(void *self)
 {
-   check_entered(self);
+   struct fake *f = self;
+   f->callers[atomic_load(&f->calls) % 1024] = (uintptr_t)pthread_self();
    enter(self);
    pause_call(self);
    leave(self);
 }
 
 static void NPT_STDMETHODCALLTYPE
-mt_enter(void *self)
+mt_enter_leave(void *self)
 {
-   struct fake *f = self;
-   const uintptr_t me = self_thread();
-   const uintptr_t by = atomic_load(&f->entered_by);
-   if (by == me) {
-      f->entered_depth++;
-      return;
-   }
-   if (by)
-      atomic_fetch_add(&f->foreign_calls, 1);
-   atomic_store(&f->entered_by, me);
-   f->entered_depth = 1;
+   atomic_fetch_add(&((struct fake *)self)->host_enters, 1);
 }
 
-static void NPT_STDMETHODCALLTYPE
-mt_leave(void *self)
+static BOOL NPT_STDMETHODCALLTYPE
+mt_get_protected(void *self)
 {
-   struct fake *f = self;
-   if (atomic_load(&f->entered_by) != self_thread()) {
-      atomic_fetch_add(&f->foreign_leaves, 1);
-      return;
-   }
-   if (--f->entered_depth == 0)
-      atomic_store(&f->entered_by, 0);
+   return !((struct fake *)self)->unprotected;
 }
 
 static void NPT_STDMETHODCALLTYPE
@@ -260,7 +234,6 @@ ctx11_update(void *self, void *res, UINT sub, const D3D11_BOX *box,
    (void)src;
    (void)row_pitch;
    (void)depth_pitch;
-   check_entered(self);
    enter(self);
    pause_call(NULL);
    leave(self);
@@ -305,6 +278,12 @@ device_create_list(void *self, UINT node_mask, D3D12_COMMAND_LIST_TYPE type,
    return 0;
 }
 
+static UINT64 NPT_STDMETHODCALLTYPE
+fence_get_value(void *self)
+{
+   return atomic_load(&((struct fake *)self)->value);
+}
+
 static HRESULT NPT_STDMETHODCALLTYPE
 fence_set_event(void *self, UINT64 value, HANDLE event)
 {
@@ -318,6 +297,7 @@ fence_set_event(void *self, UINT64 value, HANDLE event)
 static void *const fence_vtbl[] = {
    [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
    [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D12Fence_GetCompletedValue] = (void *)fence_get_value,
    [NPT_VTBL_ID3D12Fence_SetEventOnCompletion] = (void *)fence_set_event,
 };
 
@@ -343,10 +323,65 @@ static void *const queue_vtbl[] = {
 static void *const ctx11_vtbl[] = {
    [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
    [2] = (void *)fake_release,
-   [NPT_VTBL_ID3D11Multithread_Enter] = (void *)mt_enter,
-   [NPT_VTBL_ID3D11Multithread_Leave] = (void *)mt_leave,
+   [NPT_VTBL_ID3D11Multithread_Enter] = (void *)mt_enter_leave,
+   [NPT_VTBL_ID3D11Multithread_Leave] = (void *)mt_enter_leave,
+   [NPT_VTBL_ID3D11Multithread_GetMultithreadProtected] =
+      (void *)mt_get_protected,
    [NPT_VTBL_ID3D11DeviceContext_UpdateSubresource] = (void *)ctx11_update,
    [NPT_VTBL_ID3D11DeviceContext_Flush] = (void *)ctx11_flush,
+};
+
+static HRESULT NPT_STDMETHODCALLTYPE
+device11_qi(void *self, const GUID *riid, void **out)
+{
+   if (!memcmp(riid, &NPT_IID_ID3D11DeviceContext, sizeof(*riid))) {
+      *out = NULL;
+      return NPT_E_NOINTERFACE;
+   }
+   return fake_qi(self, riid, out);
+}
+
+static void NPT_STDMETHODCALLTYPE
+device11_get_context(void *self, void **out)
+{
+   struct fake *dc = ((struct fake *)self)->immediate;
+   fake_add_ref(dc);
+   *out = dc;
+}
+
+/* A D3D11 device, which also answers as its ID3D11Multithread. */
+static void *const device11_vtbl[] = {
+   [0] = (void *)device11_qi, [1] = (void *)fake_add_ref,
+   [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D11Multithread_Enter] = (void *)mt_enter_leave,
+   [NPT_VTBL_ID3D11Multithread_Leave] = (void *)mt_enter_leave,
+   [NPT_VTBL_ID3D11Multithread_GetMultithreadProtected] =
+      (void *)mt_get_protected,
+   [NPT_VTBL_ID3D11Device_GetImmediateContext] = (void *)device11_get_context,
+};
+
+static HRESULT NPT_STDMETHODCALLTYPE
+set_private_interface(void *self, const GUID *guid, void *iface)
+{
+   (void)guid;
+   (void)iface;
+   atomic_fetch_add(&((struct fake *)self)->private_interfaces, 1);
+   return 0;
+}
+
+static void *const private_vtbl[] = {
+   [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
+   [2] = (void *)fake_release,
+   [NPT_VTBL_IDXGIObject_SetPrivateDataInterface] =
+      (void *)set_private_interface,
+   [NPT_VTBL_ID3D11DeviceChild_SetPrivateDataInterface] =
+      (void *)set_private_interface,
+   [NPT_VTBL_ID3D11VideoDevice_SetPrivateDataInterface] =
+      (void *)set_private_interface,
+   [NPT_VTBL_ID3D11Device_SetPrivateDataInterface] =
+      (void *)set_private_interface,
+   [NPT_VTBL_ID3D12Object_SetPrivateDataInterface] =
+      (void *)set_private_interface,
 };
 
 static void *const tex11_vtbl[] = {
@@ -519,6 +554,18 @@ call_ctx11_flush(struct stream *s, uint64_t context)
                           METHOD_CTX11_FLUSH, context));
 }
 
+static void
+call_set_private_interface(struct stream *s, uint16_t iface, uint8_t method,
+                           uint64_t self, uint64_t data)
+{
+   const size_t at = begin_call(s, iface, method, self);
+   put_u64(s, 1);
+   static const uint8_t guid[16] = { 1 };
+   put(s, guid, sizeof(guid));
+   put_u64(s, data);
+   end_call(s, at);
+}
+
 /* RESOURCE_UPDATE of a whole 4x4 RGBA8 texture through `context`. */
 static void
 call_resource_update(struct stream *s, uint64_t context, uint64_t texture)
@@ -623,6 +670,76 @@ ring_join(struct ring *r)
    return r->ok;
 }
 
+/* A live ring on memory of its own, with npt_ring.c's thread. */
+#define LIVE_BUFFER 65536u
+
+struct live_ring {
+   struct npt_ring *ring;
+   struct npt_resource res;
+   uint32_t tail;
+   _Alignas(4096) uint8_t mem[4096 + LIVE_BUFFER];
+};
+
+static struct live_ring *
+live_new(struct npt_context *ctx)
+{
+   struct live_ring *l = aligned_alloc(4096, sizeof(*l));
+   memset(l, 0, sizeof(*l));
+   l->res.u.data = l->mem;
+   l->res.size = sizeof(l->mem);
+   const struct npt_ring_layout layout = {
+      .resource = &l->res,
+      .head = { 0, 4 },
+      .tail = { 64, 68 },
+      .status = { 128, 132 },
+      .buffer = { 4096, 4096 + LIVE_BUFFER },
+   };
+   l->ring = npt_ring_create(&layout, ctx, 1000 * 1000);
+   list_inithead(&l->ring->head);
+   npt_ring_start(l->ring);
+   return l;
+}
+
+static void
+live_submit(struct live_ring *l, const struct stream *s)
+{
+   memcpy(l->mem + 4096 + l->tail, s->bytes, s->size);
+   l->tail += (uint32_t)s->size;
+   atomic_store((atomic_uint *)(l->mem + 64), l->tail);
+   npt_ring_notify(l->ring);
+}
+
+static bool
+live_drained(const struct live_ring *l)
+{
+   return atomic_load((const atomic_uint *)l->mem) == l->tail;
+}
+
+static void
+live_end(struct live_ring *l)
+{
+   npt_ring_stop(l->ring);
+   npt_ring_destroy(l->ring);
+   free(l);
+}
+
+static bool
+comes_true(bool (*test)(const void *), const void *arg, int ms)
+{
+   for (int i = 0; i < ms; i++) {
+      if (test(arg))
+         return true;
+      usleep(1000);
+   }
+   return test(arg);
+}
+
+static bool
+is_drained(const void *l)
+{
+   return live_drained(l);
+}
+
 static void
 retire_fence(uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id)
 {
@@ -640,6 +757,8 @@ retire_fence(uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id)
 #define ID_MT 0x600
 #define ID_DEVICE 0x700
 #define ID_FENCE 0x800
+#define ID_PRIVATE 0x900
+#define ID_MT2 0xa00
 
 static void
 wait_inside(struct fake *f)
@@ -1158,6 +1277,182 @@ test_created_list_holds_allocator(void)
    return 1;
 }
 
+/* A D3D11 device with its immediate context, which no id names. */
+static struct fake *
+add_device11(struct npt_context *ctx, uint64_t multithread_id)
+{
+   struct fake *device = fake_new(device11_vtbl);
+   device->immediate = fake_new(ctx11_vtbl);
+   npt_context_register_object(ctx, multithread_id, device,
+                               NPT_OBJECT_TYPE_ID3D11MULTITHREAD);
+   return device;
+}
+
+static void
+free_device11(struct fake *device)
+{
+   free(device->immediate);
+   free(device);
+}
+
+/* Ring A enters a device's ID3D11Multithread; the ids of the context and
+ * of the Multithread are released and others given meanwhile.  Ring B's
+ * call on the context's new id still waits for A's Leave. */
+static int
+test_enter_outlives_ids(void)
+{
+   struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+   EXPECT(ctx);
+   struct fake *device = add_device11(ctx, ID_MT);
+   struct fake *dc = device->immediate;
+   atomic_fetch_add(&dc->refs, 1);
+   npt_context_register_object(ctx, ID_CTX11, dc,
+                               NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+
+   struct ring a, b;
+   ring_init(&a, ctx);
+   ring_init(&b, ctx);
+   call_mt(&a.stream, ID_MT, METHOD_MT_ENTER);
+   EXPECT(ring_submit(&a));
+
+   npt_context_release_object(ctx, ID_CTX11);
+   /* The device's ref, and the Enter's. */
+   EXPECT(atomic_load(&dc->refs) == 2);
+   atomic_fetch_add(&device->refs, 1);
+   npt_context_release_object(ctx, ID_MT);
+   atomic_fetch_add(&dc->refs, 1);
+   npt_context_register_object(ctx, ID_CTX11 + 1, dc,
+                               NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+   npt_context_register_object(ctx, ID_MT + 1, device,
+                               NPT_OBJECT_TYPE_ID3D11MULTITHREAD);
+
+   call_ctx11_flush(&b.stream, ID_CTX11 + 1);
+   ring_start(&b, 1);
+   usleep(100 * 1000);
+   EXPECT(atomic_load(&dc->calls) == 0);
+   a.stream.size = 0;
+   call_ctx11_flush(&a.stream, ID_CTX11 + 1);
+   call_mt(&a.stream, ID_MT + 1, METHOD_MT_LEAVE);
+   EXPECT(ring_submit(&a));
+   EXPECT(ring_join(&b));
+   EXPECT(atomic_load(&dc->calls) == 2);
+   EXPECT(dc->callers[0] == (uintptr_t)pthread_self());
+   EXPECT(atomic_load(&dc->refs) == 2);
+   EXPECT(atomic_load(&device->host_enters) == 0);
+
+   ring_fini(&a);
+   ring_fini(&b);
+   npt_context_destroy(ctx);
+   free_device11(device);
+   return 1;
+}
+
+/* Enter on a device that is not multithread protected keeps nothing. */
+static int
+test_enter_unprotected(void)
+{
+   struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+   EXPECT(ctx);
+   struct fake *device = add_device11(ctx, ID_MT);
+   struct fake *dc = device->immediate;
+   device->unprotected = true;
+   atomic_fetch_add(&dc->refs, 1);
+   npt_context_register_object(ctx, ID_CTX11, dc,
+                               NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+   struct ring a, b;
+   ring_init(&a, ctx);
+   ring_init(&b, ctx);
+   call_mt(&a.stream, ID_MT, METHOD_MT_ENTER);
+   EXPECT(ring_submit(&a));
+   call_ctx11_flush(&b.stream, ID_CTX11);
+   EXPECT(ring_submit(&b));
+   EXPECT(atomic_load(&dc->calls) == 1);
+   ring_fini(&a);
+   ring_fini(&b);
+   npt_context_destroy(ctx);
+   free_device11(device);
+   return 1;
+}
+
+/* A ring that ends inside Enter lets the context go: a call waiting for it
+ * on another ring runs. */
+static int
+test_ring_ends_inside_enter(void)
+{
+   struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+   EXPECT(ctx);
+   struct fake *device = add_device11(ctx, ID_MT);
+   struct fake *dc = device->immediate;
+   atomic_fetch_add(&dc->refs, 1);
+   npt_context_register_object(ctx, ID_CTX11, dc,
+                               NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+
+   struct live_ring *a = live_new(ctx), *b = live_new(ctx);
+   static struct stream s;
+   s.size = 0;
+   call_mt(&s, ID_MT, METHOD_MT_ENTER);
+   call_mt(&s, ID_MT, METHOD_MT_ENTER);
+   live_submit(a, &s);
+   EXPECT(comes_true(is_drained, a, 1000));
+   s.size = 0;
+   call_ctx11_flush(&s, ID_CTX11);
+   live_submit(b, &s);
+   usleep(100 * 1000);
+   EXPECT(atomic_load(&dc->calls) == 0);
+   live_end(a);
+   EXPECT(comes_true(is_drained, b, 1000));
+   EXPECT(atomic_load(&dc->calls) == 1);
+   /* The device's ref and the id's. */
+   EXPECT(atomic_load(&dc->refs) == 2);
+   /* The host library's lock, which only A's thread could have left. */
+   EXPECT(atomic_load(&device->host_enters) == 0);
+
+   live_end(b);
+   npt_context_destroy(ctx);
+   free_device11(device);
+   return 1;
+}
+
+/* Two rings inside two devices' Enters, each entering the other's, wait
+ * for each other, and either can still be stopped. */
+static int
+test_rings_enter_crosswise(void)
+{
+   struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+   EXPECT(ctx);
+   struct fake *first = add_device11(ctx, ID_MT);
+   struct fake *second = add_device11(ctx, ID_MT2);
+   struct live_ring *a = live_new(ctx), *b = live_new(ctx);
+   static struct stream s;
+   s.size = 0;
+   call_mt(&s, ID_MT, METHOD_MT_ENTER);
+   live_submit(a, &s);
+   s.size = 0;
+   call_mt(&s, ID_MT2, METHOD_MT_ENTER);
+   live_submit(b, &s);
+   EXPECT(comes_true(is_drained, a, 1000));
+   EXPECT(comes_true(is_drained, b, 1000));
+   s.size = 0;
+   call_mt(&s, ID_MT2, METHOD_MT_ENTER);
+   live_submit(a, &s);
+   s.size = 0;
+   call_mt(&s, ID_MT, METHOD_MT_ENTER);
+   live_submit(b, &s);
+   usleep(100 * 1000);
+   EXPECT(!live_drained(a));
+   EXPECT(!live_drained(b));
+   live_end(a);
+   EXPECT(comes_true(is_drained, b, 1000));
+   live_end(b);
+   EXPECT(atomic_load(&first->immediate->refs) == 1);
+   EXPECT(atomic_load(&second->immediate->refs) == 1);
+
+   npt_context_destroy(ctx);
+   free_device11(first);
+   free_device11(second);
+   return 1;
+}
+
 /* Ring A enters the context's ID3D11Multithread, makes context calls and
  * leaves; ring B's context calls wait outside, and its Leave without an
  * Enter is refused. */
@@ -1190,9 +1485,15 @@ test_multithread_enter_holds_context(void)
 
    EXPECT(atomic_load(&dc->calls) == 3 * ROUNDS);
    EXPECT(atomic_load(&dc->overlaps) == 0);
-   EXPECT(atomic_load(&dc->foreign_calls) == 0);
-   EXPECT(atomic_load(&dc->foreign_leaves) == 0);
-   EXPECT(atomic_load(&dc->entered_by) == 0);
+   EXPECT(atomic_load(&dc->host_enters) == 0);
+   /* Nothing came between the two calls of an Enter. */
+   const uintptr_t entering = (uintptr_t)a.thread;
+   for (int i = 0; i < 3 * ROUNDS; i++) {
+      if (dc->callers[i] != entering)
+         continue;
+      EXPECT(dc->callers[i + 1] == entering);
+      i++;
+   }
 
    ring_fini(&a);
    ring_fini(&b);
@@ -1201,8 +1502,8 @@ test_multithread_enter_holds_context(void)
    return 1;
 }
 
-/* An event token with no event behind it would reach the fence as a NULL
- * event, a wait in the ring for a value that may never come. */
+/* An event token with no event behind it is not the NULL event, which
+ * would wait in the ring. */
 static int
 test_unknown_event_refused(void)
 {
@@ -1214,10 +1515,8 @@ test_unknown_event_refused(void)
    struct ring a;
    ring_init(&a, ctx);
    call_fence_set_event(&a.stream, ID_FENCE, 0x1234);
-   call_fence_set_event(&a.stream, ID_FENCE, 0);
    EXPECT(ring_submit(&a));
-   /* Only the NULL event, D3D12's own blocking form, reaches the fence. */
-   EXPECT(atomic_load(&fence->calls) == 1);
+   EXPECT(atomic_load(&fence->calls) == 0);
 
    ring_fini(&a);
    npt_context_destroy(ctx);
@@ -1225,12 +1524,123 @@ test_unknown_event_refused(void)
    return 1;
 }
 
+
 static double
 now_s(void)
 {
    struct timespec ts;
    clock_gettime(CLOCK_MONOTONIC, &ts);
    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+/* SetEventOnCompletion without an event returns once the fence is there,
+ * and a ring waiting in it for a value that never comes still stops. */
+static int
+test_fence_wait_without_event(void)
+{
+   struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+   EXPECT(ctx);
+   struct fake *fence = fake_new(fence_vtbl);
+   npt_context_register_object(ctx, ID_FENCE, fence,
+                               NPT_OBJECT_TYPE_ID3D12FENCE);
+   struct live_ring *a = live_new(ctx);
+   static struct stream s;
+   s.size = 0;
+   call_fence_set_event(&s, ID_FENCE, 0);
+   live_submit(a, &s);
+   usleep(50 * 1000);
+   EXPECT(!live_drained(a));
+   atomic_store(&fence->value, 1);
+   EXPECT(comes_true(is_drained, a, 1000));
+   atomic_store(&fence->value, 0);
+   live_submit(a, &s);
+   usleep(50 * 1000);
+   EXPECT(!live_drained(a));
+   const double t0 = now_s();
+   live_end(a);
+   EXPECT(now_s() - t0 < 1);
+   /* The host library's own wait was never used. */
+   EXPECT(atomic_load(&fence->calls) == 0);
+   EXPECT(atomic_load(&fence->refs) == 1);
+
+   npt_context_destroy(ctx);
+   free(fence);
+   return 1;
+}
+
+/* A use waits for its object's Create by the clock: other registrations,
+ * each of which wakes it, do not use the wait up. */
+static int
+test_await_through_registrations(void)
+{
+   struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+   EXPECT(ctx);
+   struct fake *list = fake_new(list_vtbl), *other = fake_new(list_vtbl);
+   struct live_ring *a = live_new(ctx);
+   static struct stream s;
+   s.size = 0;
+   call_list_close(&s, ID_LIST);
+   live_submit(a, &s);
+   for (uint64_t i = 0; i < 1000; i++) {
+      npt_context_register_object(ctx, 0x10000 + i, other,
+                                  NPT_OBJECT_TYPE_ID3D12GRAPHICSCOMMANDLIST);
+      usleep(100);
+   }
+   EXPECT(!live_drained(a));
+   npt_context_register_object(ctx, ID_LIST, list,
+                               NPT_OBJECT_TYPE_ID3D12GRAPHICSCOMMANDLIST);
+   EXPECT(comes_true(is_drained, a, 1000));
+   EXPECT(atomic_load(&list->calls) == 1);
+
+   live_end(a);
+   npt_context_destroy(ctx);
+   free(list);
+   free(other);
+   return 1;
+}
+
+/* An interface kept as private data would come back from GetPrivateData as
+ * a host address, so none is kept. */
+static int
+test_private_interface_refused(void)
+{
+   static const struct {
+      npt_object_type type;
+      uint16_t iface;
+      uint8_t method;
+   } cases[] = {
+      { NPT_OBJECT_TYPE_IDXGIOBJECT, NPT_IFACE_ID_IDXGIObject,
+        NPT_METHOD_IDXGIObject_SetPrivateDataInterface },
+      { NPT_OBJECT_TYPE_ID3D11DEVICECHILD, NPT_IFACE_ID_ID3D11DeviceChild,
+        NPT_METHOD_ID3D11DeviceChild_SetPrivateDataInterface },
+      { NPT_OBJECT_TYPE_ID3D11VIDEODEVICE, NPT_IFACE_ID_ID3D11VideoDevice,
+        NPT_METHOD_ID3D11VideoDevice_SetPrivateDataInterface },
+      { NPT_OBJECT_TYPE_ID3D11DEVICE, NPT_IFACE_ID_ID3D11Device,
+        NPT_METHOD_ID3D11Device_SetPrivateDataInterface },
+      { NPT_OBJECT_TYPE_ID3D12OBJECT, NPT_IFACE_ID_ID3D12Object,
+        NPT_METHOD_ID3D12Object_SetPrivateDataInterface },
+   };
+   struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+   EXPECT(ctx);
+   struct ring a;
+   ring_init(&a, ctx);
+   struct fake *objects[sizeof(cases) / sizeof(cases[0])];
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      objects[i] = fake_new(private_vtbl);
+      npt_context_register_object(ctx, ID_PRIVATE + i, objects[i],
+                                  cases[i].type);
+      call_set_private_interface(&a.stream, cases[i].iface, cases[i].method,
+                                 ID_PRIVATE + i, ID_PRIVATE);
+   }
+   EXPECT(ring_submit(&a));
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+      EXPECT(atomic_load(&objects[i]->private_interfaces) == 0);
+
+   ring_fini(&a);
+   npt_context_destroy(ctx);
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+      free(objects[i]);
+   return 1;
 }
 
 #define BENCH_CALLS 64
@@ -1316,6 +1726,7 @@ main(int argc, char **argv)
       return 0;
    }
    printf("neptune serialised dispatch tests:\n");
+   npt_profile_init();
 
    RUN_TEST(test_two_rings_close_one_list);
    RUN_TEST(test_execute_against_allocator_reset);
@@ -1328,7 +1739,14 @@ main(int argc, char **argv)
    RUN_TEST(test_execute_bundle_holds_bundle);
    RUN_TEST(test_created_list_holds_allocator);
    RUN_TEST(test_multithread_enter_holds_context);
+   RUN_TEST(test_enter_outlives_ids);
+   RUN_TEST(test_enter_unprotected);
+   RUN_TEST(test_ring_ends_inside_enter);
+   RUN_TEST(test_rings_enter_crosswise);
    RUN_TEST(test_unknown_event_refused);
+   RUN_TEST(test_fence_wait_without_event);
+   RUN_TEST(test_await_through_registrations);
+   RUN_TEST(test_private_interface_refused);
 
    printf("\n%d/%d tests passed\n", tests_run - tests_failed, tests_run);
    return tests_failed ? 1 : 0;

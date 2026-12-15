@@ -314,6 +314,10 @@ void
 npt_context_remove_dispatcher(struct npt_context *ctx,
                               struct npt_cs_decoder *dec);
 
+/* Ends every Enter a decoder is inside, when it decodes nothing more. */
+void
+npt_context_leave_all(struct npt_context *ctx, struct npt_cs_decoder *dec);
+
 typedef void (*npt_reclaim_fn)(struct npt_context *ctx, void *arg,
                                uint64_t arg2);
 
@@ -343,19 +347,31 @@ npt_context_lockset(void);
 bool
 npt_context_hold_object(struct npt_context *ctx, void *obj);
 
-/* ID3D11Multithread::Enter on the device context `obj`: takes its lock
- * and keeps it past the command until this ring's matching Leave.  False
- * when the ring has no room for it, and Enter must not run. */
+/* ID3D11Multithread::Enter on the device context `obj`: no other ring
+ * calls it until this ring's matching Leave or its end, whatever ids come
+ * and go.  False when the ring has no room for it or gave up waiting. */
 bool
 npt_context_enter_object(struct npt_context *ctx, void *obj);
 
-/* Whether this ring entered `obj` and has not left it. */
+/* Ends one npt_context_enter_object of `obj` by this ring; false when
+ * there is none. */
 bool
-npt_context_entered(struct npt_context *ctx, void *obj);
-
-/* Ends one npt_context_enter_object of `obj` by this ring. */
-void
 npt_context_leave_object(struct npt_context *ctx, void *obj);
+
+/* Whether a command that has waited `waited_ns` for another ring must give
+ * up: its ring is stopping, its context failed, or no ring is there to be
+ * stopped and it has been long enough. */
+bool
+npt_context_wait_abandoned(struct npt_context *ctx, uint64_t waited_ns);
+
+/* Around a wait without an end of its own, in a command that holds no lock
+ * and has its own refs to what it uses: releases stop waiting for the
+ * command.  `quiet` is what the first returned. */
+bool
+npt_context_begin_quiet(void);
+
+void
+npt_context_end_quiet(struct npt_context *ctx, bool quiet);
 
 /* Locks the object behind `obj` unless another thread holds it, for a
  * caller between commands or inside one.  False when it is busy; else

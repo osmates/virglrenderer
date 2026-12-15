@@ -263,11 +263,11 @@ struct npt_identity {
    uint32_t cap;
    /* Made on first use (npt_serial.h), with the identity's ref. */
    struct npt_object_lock *lock;
-   /* Unregistered ids whose host ref waits for the commands that looked
-    * them up (npt_context_release_host).  The identity, and with it the
-    * lock those commands take by the object's IUnknown, lasts until the
-    * last of them. */
-   uint32_t releasing;
+   /* Uses of the lock that outlast the ids: an unregistered id whose host
+    * ref waits for the commands that looked it up
+    * (npt_context_release_host), and a ring inside Enter.  A later id of
+    * the same object finds the same lock. */
+   uint32_t pins;
 };
 
 /* The object behind an interface pointer, as COM defines it. */
@@ -291,28 +291,37 @@ npt_identity_find_locked(struct npt_context *ctx, void *unknown)
    return entry ? entry->data : NULL;
 }
 
+/* Caller holds object_mutex. */
+static struct npt_identity *
+npt_identity_get_locked(struct npt_context *ctx, void *unknown)
+{
+   struct npt_identity *ident = npt_identity_find_locked(ctx, unknown);
+   if (ident)
+      return ident;
+   ident = calloc(1, sizeof(*ident));
+   if (!ident)
+      return NULL;
+   ident->unknown = unknown;
+   struct hash_entry *early =
+      _mesa_hash_table_search(ctx->early_locks, unknown);
+   if (early) {
+      ident->lock = early->data;
+      _mesa_hash_table_remove(ctx->early_locks, early);
+   }
+   _mesa_hash_table_insert(ctx->identity_table, ident->unknown, ident);
+   return ident;
+}
+
 /* Caller holds object_mutex.  Records `id` as a registration of the
  * object `unknown`; the first one becomes the primary. */
 static void
 npt_identity_add_locked(struct npt_context *ctx, void *unknown, uint64_t id)
 {
-   struct npt_identity *ident = npt_identity_find_locked(ctx, unknown);
-   if (!ident) {
-      ident = calloc(1, sizeof(*ident));
-      if (!ident)
-         return;
-      ident->unknown = unknown;
+   struct npt_identity *ident = npt_identity_get_locked(ctx, unknown);
+   if (!ident)
+      return;
+   if (ident->count == 0)
       ident->primary_id = id;
-      struct hash_entry *early =
-         _mesa_hash_table_search(ctx->early_locks, unknown);
-      if (early) {
-         ident->lock = early->data;
-         _mesa_hash_table_remove(ctx->early_locks, early);
-      }
-      _mesa_hash_table_insert(ctx->identity_table, ident->unknown, ident);
-   } else if (ident->count == 0) {
-      ident->primary_id = id;
-   }
    if (ident->count == ident->cap) {
       const uint32_t cap = ident->cap ? ident->cap * 2 : 4;
       uint64_t *ids = realloc(ident->ids, cap * sizeof(*ids));
@@ -324,12 +333,12 @@ npt_identity_add_locked(struct npt_context *ctx, void *unknown, uint64_t id)
    ident->ids[ident->count++] = id;
 }
 
-/* Caller holds object_mutex.  Frees an identity no id and no pending
- * host release names. */
+/* Caller holds object_mutex.  Frees an identity no id names and nothing
+ * pins. */
 static void
 npt_identity_drop_locked(struct npt_context *ctx, struct npt_identity *ident)
 {
-   if (ident->count || ident->releasing)
+   if (ident->count || ident->pins)
       return;
    struct hash_entry *entry =
       _mesa_hash_table_search(ctx->identity_table, ident->unknown);
@@ -796,36 +805,44 @@ static struct npt_object *
 npt_context_await_object_locked(struct npt_context *ctx, uint64_t id)
 {
    const uint64_t slice_ns = 10ull * 1000 * 1000;
-   const uint64_t give_up_ns = NPT_AWAIT_BUDGET_NS;
-   uint64_t waited_ns = 0;
    const struct npt_ring *self = npt_ring_current();
    /* The command's own budget, so a command naming many ids cannot wait
     * for each in turn. */
-   uint64_t *budget =
-      npt_current_decoder ? &npt_current_decoder->await_budget_ns : NULL;
+   uint64_t no_command = NPT_AWAIT_BUDGET_NS;
+   uint64_t *budget = npt_current_decoder ?
+                      &npt_current_decoder->await_budget_ns : &no_command;
+   const uint64_t limit_ns = *budget;
+   const uint64_t since = npt_profile_now_ns();
+   struct hash_entry *entry;
 
    ctx->object_waiters++;
    for (;;) {
-      struct hash_entry *entry =
-         _mesa_hash_table_search(ctx->object_table, &id);
-      if (entry || ctx->cs_fatal_error || (self && !self->started)) {
-         ctx->object_waiters--;
-         return entry ? entry->data : NULL;
-      }
-      if (waited_ns >= give_up_ns || (budget && *budget == 0)) {
-         ctx->object_waiters--;
+      entry = _mesa_hash_table_search(ctx->object_table, &id);
+      /* Every registration wakes this, so the clock says how long it has
+       * been, not the count of waits. */
+      const uint64_t waited_ns = npt_profile_now_ns() - since;
+      *budget = waited_ns < limit_ns ? limit_ns - waited_ns : 0;
+      if (entry || ctx->cs_fatal_error || (self && !self->started))
+         break;
+      if (!*budget) {
          npt_log("object table: id 0x%016" PRIx64 " still unregistered "
                  "after %" PRIu64 " ms; giving up", id,
                  waited_ns / 1000000);
-         return NULL;
+         break;
       }
-      const uint64_t slice =
-         budget && *budget < slice_ns ? *budget : slice_ns;
-      npt_cnd_wait_rel_ns(&ctx->object_cond, &ctx->object_mutex, slice);
-      waited_ns += slice;
-      if (budget)
-         *budget -= slice;
+      npt_cnd_wait_rel_ns(&ctx->object_cond, &ctx->object_mutex,
+                          MIN2(*budget, slice_ns));
    }
+   ctx->object_waiters--;
+   return entry ? entry->data : NULL;
+}
+
+bool
+npt_context_wait_abandoned(struct npt_context *ctx, uint64_t waited_ns)
+{
+   const struct npt_ring *self = npt_ring_current();
+   return ctx->cs_fatal_error ||
+          (self ? !self->started : waited_ns >= NPT_AWAIT_BUDGET_NS);
 }
 
 /* Caller holds object_mutex. */
@@ -1041,7 +1058,7 @@ npt_context_release_host(struct npt_context *ctx, void *arg, uint64_t guest_id)
       release->identity ? npt_identity_find_locked(ctx, release->identity)
                         : NULL;
    if (ident) {
-      ident->releasing--;
+      ident->pins--;
       npt_identity_drop_locked(ctx, ident);
    }
    mtx_unlock(&ctx->object_mutex);
@@ -1090,7 +1107,7 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
       struct npt_identity *ident =
          e->identity ? npt_identity_find_locked(ctx, e->identity) : NULL;
       if (ident)
-         ident->releasing++;
+         ident->pins++;
    }
    /* The id leaves the table under the lock, so no canonical answer can
     * name it again on its way out. */
@@ -1233,9 +1250,37 @@ struct npt_reclaim_item {
 static void
 npt_context_reclaim(struct npt_context *ctx, bool all);
 
+/* Ends an Enter, and the pin and host ref it held. */
+static void
+npt_context_end_enter(struct npt_context *ctx, struct npt_lockset *set,
+                      struct npt_entered *entered)
+{
+   void *object = entered->object;
+   npt_lockset_leave(set, entered);
+   mtx_lock(&ctx->object_mutex);
+   struct npt_identity *ident = npt_identity_find_locked(ctx, object);
+   if (ident) {
+      ident->pins--;
+      npt_identity_drop_locked(ctx, ident);
+   }
+   mtx_unlock(&ctx->object_mutex);
+   npt_com_release(object);
+}
+
+void
+npt_context_leave_all(struct npt_context *ctx, struct npt_cs_decoder *dec)
+{
+   if (dec->lockset.entered_count)
+      npt_log("object lock: a ring ended inside ID3D11Multithread::Enter");
+   while (dec->lockset.entered_count)
+      npt_context_end_enter(ctx, &dec->lockset, &dec->lockset.entered[0]);
+}
+
 void
 npt_context_add_dispatcher(struct npt_context *ctx, struct npt_cs_decoder *dec)
 {
+   dec->lockset.abandoned = npt_context_wait_abandoned;
+   dec->lockset.ctx = ctx;
    mtx_lock(&ctx->reclaim.mutex);
    list_addtail(&dec->dispatcher, &ctx->reclaim.dispatchers);
    mtx_unlock(&ctx->reclaim.mutex);
@@ -1249,12 +1294,7 @@ npt_context_remove_dispatcher(struct npt_context *ctx,
    list_del(&dec->dispatcher);
    mtx_unlock(&ctx->reclaim.mutex);
 
-   struct npt_object_lock *entered[NPT_LOCKSET_MAX_ENTERED];
-   const uint32_t count = npt_lockset_leave_all(&dec->lockset, entered);
-   if (count)
-      npt_log("object lock: a ring ended inside ID3D11Multithread::Enter");
-   for (uint32_t i = 0; i < count; i++)
-      npt_context_unref_lock(ctx, entered[i]);
+   npt_context_leave_all(ctx, dec);
 }
 
 /* The epoch of the oldest command running on a decoder other than `skip`,
@@ -1444,51 +1484,49 @@ bool
 npt_context_enter_object(struct npt_context *ctx, void *obj)
 {
    struct npt_lockset *set = npt_context_lockset();
-   struct npt_object_lock *lock =
-      set ? npt_context_object_lock(ctx, obj, true) : NULL;
-   return lock && npt_lockset_add(set, lock) && npt_lockset_enter(set, lock);
-}
-
-/* The lock npt_context_enter_object took for `obj`, which may still be an
- * early one. */
-static struct npt_object_lock *
-npt_context_entered_lock(struct npt_context *ctx, void *obj)
-{
-   struct npt_lockset *set = npt_context_lockset();
    if (!set || !obj)
-      return NULL;
-   void *unknown = npt_object_identity_of(obj);
+      return false;
+   void *object = npt_object_identity_of(obj);
+   struct npt_entered *entered = npt_lockset_entered(set, object);
+   if (entered) {
+      entered->depth++;
+      return true;
+   }
+
    struct npt_object_lock *lock = NULL;
    mtx_lock(&ctx->object_mutex);
-   struct npt_identity *ident = npt_identity_find_locked(ctx, unknown);
+   struct npt_identity *ident = npt_identity_get_locked(ctx, object);
    if (ident) {
-      lock = ident->lock;
-   } else {
-      struct hash_entry *entry =
-         _mesa_hash_table_search(ctx->early_locks, unknown);
-      lock = entry ? entry->data : NULL;
+      ident->pins++;
+      lock = npt_identity_lock_locked(ident);
    }
    mtx_unlock(&ctx->object_mutex);
-   for (uint32_t i = 0; lock && i < set->entered_count; i++) {
-      if (set->entered[i].lock == lock)
-         return lock;
+   npt_com_add_ref(object);
+   if (lock && npt_lockset_add(set, lock) &&
+       npt_lockset_enter(set, lock, object))
+      return true;
+
+   if (ident) {
+      mtx_lock(&ctx->object_mutex);
+      ident->pins--;
+      npt_identity_drop_locked(ctx, ident);
+      mtx_unlock(&ctx->object_mutex);
    }
-   return NULL;
+   npt_com_release(object);
+   return false;
 }
 
 bool
-npt_context_entered(struct npt_context *ctx, void *obj)
-{
-   return npt_context_entered_lock(ctx, obj) != NULL;
-}
-
-void
 npt_context_leave_object(struct npt_context *ctx, void *obj)
 {
-   struct npt_object_lock *lock = npt_context_entered_lock(ctx, obj);
-   bool last = false;
-   if (lock && npt_lockset_leave(npt_context_lockset(), lock, &last) && last)
-      npt_context_unref_lock(ctx, lock);
+   struct npt_lockset *set = npt_context_lockset();
+   struct npt_entered *entered =
+      set && obj ? npt_lockset_entered(set, npt_object_identity_of(obj)) : NULL;
+   if (!entered)
+      return false;
+   if (--entered->depth == 0)
+      npt_context_end_enter(ctx, set, entered);
+   return true;
 }
 
 bool
@@ -1499,12 +1537,16 @@ npt_context_try_lock_object(struct npt_context *ctx, void *obj,
    struct npt_object_lock *lock = npt_context_find_lock(ctx, obj, true, true);
    if (!lock)
       return true;
-   struct npt_lockset *set = npt_context_lockset();
+   /* Between commands a ring still has what it entered. */
+   struct npt_ring *ring = npt_ring_current();
+   struct npt_lockset *set =
+      npt_current_decoder ? npt_context_lockset()
+                          : ring ? &ring->decoder.lockset : NULL;
    if (set && npt_lockset_holds(set, lock)) {
       npt_context_unref_lock(ctx, lock);
       return true;
    }
-   if (mtx_trylock(&lock->mutex) != thrd_success) {
+   if (!npt_object_lock_try(lock)) {
       npt_context_unref_lock(ctx, lock);
       return false;
    }
@@ -1874,6 +1916,7 @@ npt_context_destroy(struct npt_context *ctx)
    mtx_destroy(&ctx->deferred_mutex);
 
    /* No ring is left to be inside a command. */
+   npt_context_remove_dispatcher(ctx, &ctx->decoder);
    npt_context_reclaim(ctx, true);
 
    npt_async_create_fini(ctx);
@@ -1900,7 +1943,6 @@ npt_context_destroy(struct npt_context *ctx)
 
    npt_feedback_fini(ctx);
 
-   npt_context_remove_dispatcher(ctx, &ctx->decoder);
    npt_cs_decoder_fini(&ctx->decoder);
    npt_context_reclaim(ctx, true);
    npt_cs_encoder_fini(&ctx->encoder);
@@ -2124,22 +2166,37 @@ npt_context_ring_monitor_fini(struct npt_context *ctx)
 }
 
 bool
+npt_context_begin_quiet(void)
+{
+   /* Not inside a stream a resource carries, which the epoch keeps. */
+   struct npt_cs_decoder *dec = npt_current_decoder;
+   if (!dec || dec->dispatch_depth != 1 || dec->lockset.count ||
+       !atomic_load_explicit(&dec->epoch, memory_order_relaxed))
+      return false;
+   atomic_store_explicit(&dec->epoch, 0, memory_order_release);
+   return true;
+}
+
+void
+npt_context_end_quiet(struct npt_context *ctx, bool quiet)
+{
+   if (!quiet)
+      return;
+   atomic_store_explicit(&npt_current_decoder->epoch,
+                         atomic_load_explicit(&ctx->reclaim.epoch,
+                                              memory_order_relaxed),
+                         memory_order_relaxed);
+   atomic_thread_fence(memory_order_seq_cst);
+}
+
+bool
 npt_context_wait_ring_seqno(struct npt_context *ctx,
                             struct npt_ring *ring,
                             uint32_t ring_seqno)
 {
    bool ok = true;
 
-   /* The wait has no end of its own and uses no object, so it holds no
-    * release back; what the command looks up after starts a new epoch.
-    * Not inside a stream a resource carries, which the epoch keeps. */
-   struct npt_cs_decoder *dec = npt_current_decoder;
-   const bool quiet =
-      dec && dec->dispatch_depth == 1 &&
-      atomic_load_explicit(&dec->epoch, memory_order_relaxed) &&
-      dec->lockset.count == 0;
-   if (quiet)
-      atomic_store_explicit(&dec->epoch, 0, memory_order_release);
+   const bool quiet = npt_context_begin_quiet();
 
    mtx_lock(&ctx->wait_ring.mutex);
    /* Release-store so the producer's lockless acquire-load in
@@ -2157,13 +2214,7 @@ npt_context_wait_ring_seqno(struct npt_context *ctx,
                          memory_order_release);
    mtx_unlock(&ctx->wait_ring.mutex);
 
-   if (quiet) {
-      atomic_store_explicit(&dec->epoch,
-                            atomic_load_explicit(&ctx->reclaim.epoch,
-                                                 memory_order_relaxed),
-                            memory_order_relaxed);
-      atomic_thread_fence(memory_order_seq_cst);
-   }
+   npt_context_end_quiet(ctx, quiet);
    return ok;
 }
 

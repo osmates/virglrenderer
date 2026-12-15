@@ -2,12 +2,11 @@
  * Copyright 2026 Ngo Quoc Dat
  * SPDX-License-Identifier: MIT
  *
- * ID3D11Multithread::Enter takes the device's lock that every immediate
- * context call takes, and keeps it past the command.  Enter here also
- * keeps the immediate context's object lock until the same ring's Leave,
- * so another ring's context call waits for the Leave holding nothing,
- * where it would otherwise wait inside the host library holding the
- * context lock the entering ring needs next (npt_serial.h).
+ * ID3D11Multithread::Enter and Leave.  Every call on a device's immediate
+ * context takes that context's lock here, so an Enter is served by keeping
+ * the context from the other rings (npt_serial.h) and the host library's
+ * own device lock is left alone: it belongs to a thread, and a ring that
+ * ended inside Enter would never give it back.
  */
 
 #include "npt_com.h"
@@ -39,41 +38,39 @@ npt_multithread_context(void *multithread)
    return dc;
 }
 
+/* Does nothing while the device is not multithread protected, as D3D11
+ * has it. */
 static void
 npt_override_ID3D11Multithread_Enter(
    struct npt_dispatch_context *dctx,
    struct npt_command_ID3D11Multithread_Enter *args,
-   PFN_ID3D11Multithread_Enter original)
+   UNUSED PFN_ID3D11Multithread_Enter original)
 {
+   if (!NPT_COM_VTBL_FUNC(PFN_ID3D11Multithread_GetMultithreadProtected,
+                          npt_com_vtable(args->_self),
+                          NPT_VTBL_ID3D11Multithread_GetMultithreadProtected)(
+          args->_self))
+      return;
    void *dc = npt_multithread_context(args->_self);
-   const bool entered =
-      dc && npt_context_enter_object(npt_context_from_dispatch(dctx), dc);
+   if (!dc ||
+       !npt_context_enter_object(npt_context_from_dispatch(dctx), dc))
+      npt_log("ID3D11Multithread::Enter refused: no context to keep, this "
+              "ring keeps too many, or another never left");
    if (dc)
       npt_com_release(dc);
-   if (!entered) {
-      npt_log("ID3D11Multithread::Enter refused: no context to hold, or "
-              "this ring holds too many");
-      return;
-   }
-   original(args->_self);
 }
 
 static void
 npt_override_ID3D11Multithread_Leave(
    struct npt_dispatch_context *dctx,
    struct npt_command_ID3D11Multithread_Leave *args,
-   PFN_ID3D11Multithread_Leave original)
+   UNUSED PFN_ID3D11Multithread_Leave original)
 {
-   struct npt_context *ctx = npt_context_from_dispatch(dctx);
    void *dc = npt_multithread_context(args->_self);
-   if (dc && npt_context_entered(ctx, dc)) {
-      original(args->_self);
-      npt_context_leave_object(ctx, dc);
-   } else {
-      npt_log("ID3D11Multithread::Leave without this ring's Enter, refused");
-   }
-   if (dc)
-      npt_com_release(dc);
+   if (!dc)
+      return;
+   npt_context_leave_object(npt_context_from_dispatch(dctx), dc);
+   npt_com_release(dc);
 }
 
 struct npt_dispatch_id3d11multithread_overrides

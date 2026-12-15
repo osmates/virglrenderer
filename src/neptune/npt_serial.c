@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "npt_common.h"
+#include "npt_profile.h"
 
 struct npt_object_lock *
 npt_object_lock_create(void)
@@ -17,6 +18,11 @@ npt_object_lock_create(void)
    if (!lock)
       return NULL;
    if (mtx_init(&lock->mutex, mtx_plain) != thrd_success) {
+      free(lock);
+      return NULL;
+   }
+   if (cnd_init(&lock->left) != thrd_success) {
+      mtx_destroy(&lock->mutex);
       free(lock);
       return NULL;
    }
@@ -39,8 +45,20 @@ npt_object_lock_unref(struct npt_object_lock *lock)
 void
 npt_object_lock_destroy(struct npt_object_lock *lock)
 {
+   cnd_destroy(&lock->left);
    mtx_destroy(&lock->mutex);
    free(lock);
+}
+
+bool
+npt_object_lock_try(struct npt_object_lock *lock)
+{
+   if (mtx_trylock(&lock->mutex) != thrd_success)
+      return false;
+   if (!lock->owner)
+      return true;
+   mtx_unlock(&lock->mutex);
+   return false;
 }
 
 struct npt_object_lock *
@@ -65,23 +83,25 @@ npt_lockset_in(struct npt_object_lock *const *locks, uint32_t count,
    return false;
 }
 
-static int
-npt_lockset_entered_at(const struct npt_lockset *set,
-                       const struct npt_object_lock *lock)
+struct npt_entered *
+npt_lockset_entered(struct npt_lockset *set, const void *object)
 {
    for (uint32_t i = 0; i < set->entered_count; i++) {
-      if (set->entered[i].lock == lock)
-         return (int)i;
+      if (set->entered[i].object == object)
+         return &set->entered[i];
    }
-   return -1;
+   return NULL;
 }
 
 bool
 npt_lockset_holds(const struct npt_lockset *set,
                   const struct npt_object_lock *lock)
 {
-   return npt_lockset_in(set->held, set->count, lock) ||
-          npt_lockset_entered_at(set, lock) >= 0;
+   for (uint32_t i = 0; i < set->entered_count; i++) {
+      if (set->entered[i].lock == lock)
+         return true;
+   }
+   return npt_lockset_in(set->held, set->count, lock);
 }
 
 static bool
@@ -107,6 +127,23 @@ npt_lock_order(const void *a, const void *b)
    return x < y ? -1 : x > y;
 }
 
+/* Waits, holding `lock`'s mutex and nothing else, until no set has entered
+ * the object. */
+static bool
+npt_lockset_wait_left(const struct npt_lockset *set,
+                      struct npt_object_lock *lock)
+{
+   const uint64_t slice_ns = 10ull * 1000 * 1000;
+   const uint64_t since = npt_profile_now_ns();
+   while (lock->owner) {
+      if (set->abandoned &&
+          set->abandoned(set->ctx, npt_profile_now_ns() - since))
+         return false;
+      npt_cnd_wait_rel_ns(&lock->left, &lock->mutex, slice_ns);
+   }
+   return true;
+}
+
 /* Takes `lock`, which the set does not hold; *retook when every held lock
  * was dropped and taken again on the way. */
 static bool
@@ -116,7 +153,7 @@ npt_lockset_take(struct npt_lockset *set, struct npt_object_lock *lock,
    *retook = false;
    if (!npt_lockset_grow(&set->held, set->count, &set->cap))
       return false;
-   if (mtx_trylock(&lock->mutex) == thrd_success) {
+   if (npt_object_lock_try(lock)) {
       set->held[set->count++] = lock;
       return true;
    }
@@ -126,9 +163,24 @@ npt_lockset_take(struct npt_lockset *set, struct npt_object_lock *lock,
       mtx_unlock(&set->held[i]->mutex);
    set->held[set->count++] = lock;
    qsort(set->held, set->count, sizeof(set->held[0]), npt_lock_order);
-   for (uint32_t i = 0; i < set->count; i++)
-      mtx_lock(&set->held[i]->mutex);
    *retook = true;
+   for (uint32_t i = 0; i < set->count;) {
+      struct npt_object_lock *next = set->held[i];
+      mtx_lock(&next->mutex);
+      if (!next->owner || next->owner == set) {
+         i++;
+         continue;
+      }
+      while (i)
+         mtx_unlock(&set->held[--i]->mutex);
+      const bool left = npt_lockset_wait_left(set, next);
+      mtx_unlock(&next->mutex);
+      if (!left) {
+         set->count = 0;
+         set->list_count = 0;
+         return false;
+      }
+   }
    return true;
 }
 
@@ -181,56 +233,30 @@ npt_lockset_add_list(struct npt_lockset *set, struct npt_object_lock *list)
 }
 
 bool
-npt_lockset_enter(struct npt_lockset *set, struct npt_object_lock *lock)
+npt_lockset_enter(struct npt_lockset *set, struct npt_object_lock *lock,
+                  void *object)
 {
-   const int at = npt_lockset_entered_at(set, lock);
-   if (at >= 0) {
-      set->entered[at].depth++;
-      return true;
-   }
-   if (set->entered_count == NPT_LOCKSET_MAX_ENTERED)
+   if (set->entered_count == NPT_LOCKSET_MAX_ENTERED ||
+       !npt_lockset_in(set->held, set->count, lock))
       return false;
-   for (uint32_t i = 0; i < set->count; i++) {
-      if (set->held[i] != lock)
-         continue;
-      memmove(&set->held[i], &set->held[i + 1],
-              (set->count - i - 1) * sizeof(set->held[0]));
-      set->count--;
-      npt_object_lock_ref(lock);
-      set->entered[set->entered_count].lock = lock;
-      set->entered[set->entered_count].depth = 1;
-      set->entered_count++;
-      return true;
-   }
-   return false;
-}
-
-bool
-npt_lockset_leave(struct npt_lockset *set, struct npt_object_lock *lock,
-                  bool *last)
-{
-   *last = false;
-   const int at = npt_lockset_entered_at(set, lock);
-   if (at < 0)
-      return false;
-   if (--set->entered[at].depth)
-      return true;
-   set->entered[at] = set->entered[--set->entered_count];
-   mtx_unlock(&lock->mutex);
-   *last = true;
+   lock->owner = set;
+   set->entered[set->entered_count++] =
+      (struct npt_entered){ .lock = lock, .object = object, .depth = 1 };
    return true;
 }
 
-uint32_t
-npt_lockset_leave_all(struct npt_lockset *set, struct npt_object_lock **out)
+void
+npt_lockset_leave(struct npt_lockset *set, struct npt_entered *entered)
 {
-   const uint32_t count = set->entered_count;
-   for (uint32_t i = 0; i < count; i++) {
-      out[i] = set->entered[i].lock;
-      mtx_unlock(&out[i]->mutex);
-   }
-   set->entered_count = 0;
-   return count;
+   struct npt_object_lock *lock = entered->lock;
+   *entered = set->entered[--set->entered_count];
+   const bool held = npt_lockset_in(set->held, set->count, lock);
+   if (!held)
+      mtx_lock(&lock->mutex);
+   lock->owner = NULL;
+   cnd_broadcast(&lock->left);
+   if (!held)
+      mtx_unlock(&lock->mutex);
 }
 
 void
@@ -245,9 +271,8 @@ void
 npt_lockset_fini(struct npt_lockset *set)
 {
    npt_lockset_release(set);
-   struct npt_object_lock *left[NPT_LOCKSET_MAX_ENTERED];
-   if (npt_lockset_leave_all(set, left))
-      npt_log("object lock: a decoder ended inside ID3D11Multithread::Enter");
+   while (set->entered_count)
+      npt_lockset_leave(set, &set->entered[0]);
    free(set->held);
    free(set->lists);
    set->held = NULL;

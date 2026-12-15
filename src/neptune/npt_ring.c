@@ -594,6 +594,8 @@ npt_ring_thread(void *arg)
       }
    }
 
+   npt_context_leave_all(ctx, &ring->decoder);
+
    if (ret < 0) {
       npt_ring_set_status_bits(ring, NPT_RING_STATUS_FATAL_BIT);
       npt_context_on_ring_fatal(ring->context);
