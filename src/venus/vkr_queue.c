@@ -374,6 +374,23 @@ vkr_semaphore_values_fit(const VkSemaphore *semaphores,
    return true;
 }
 
+static bool
+vkr_submit_values_fit(const void *next,
+                      const VkSemaphore *waits,
+                      uint32_t wait_count,
+                      const VkSemaphore *signals,
+                      uint32_t signal_count)
+{
+   const VkTimelineSemaphoreSubmitInfo *values =
+      vkr_find_struct(next, VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO);
+
+   return !values ||
+          (vkr_semaphore_values_fit(waits, wait_count, values->pWaitSemaphoreValues,
+                                    values->waitSemaphoreValueCount) &&
+           vkr_semaphore_values_fit(signals, signal_count, values->pSignalSemaphoreValues,
+                                    values->signalSemaphoreValueCount));
+}
+
 static void
 vkr_dispatch_vkQueueSubmit(struct vn_dispatch_context *dispatch,
                            struct vn_command_vkQueueSubmit *args)
@@ -384,15 +401,9 @@ vkr_dispatch_vkQueueSubmit(struct vn_dispatch_context *dispatch,
 
    for (uint32_t i = 0; i < args->submitCount; i++) {
       const VkSubmitInfo *submit = &args->pSubmits[i];
-      const VkTimelineSemaphoreSubmitInfo *values =
-         vkr_find_struct(submit->pNext, VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO);
-      if (values &&
-          (!vkr_semaphore_values_fit(submit->pWaitSemaphores, submit->waitSemaphoreCount,
-                                     values->pWaitSemaphoreValues,
-                                     values->waitSemaphoreValueCount) ||
-           !vkr_semaphore_values_fit(
-              submit->pSignalSemaphores, submit->signalSemaphoreCount,
-              values->pSignalSemaphoreValues, values->signalSemaphoreValueCount))) {
+      if (!vkr_submit_values_fit(submit->pNext, submit->pWaitSemaphores,
+                                 submit->waitSemaphoreCount, submit->pSignalSemaphores,
+                                 submit->signalSemaphoreCount)) {
          vkr_context_set_fatal(dispatch->data);
          return;
       }
@@ -407,12 +418,22 @@ vkr_dispatch_vkQueueSubmit(struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkQueueBindSparse(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkQueueBindSparse(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkQueueBindSparse *args)
 {
    TRACE_FUNC();
    struct vkr_queue *queue = vkr_queue_from_handle(args->queue);
    struct vn_device_proc_table *vk = &queue->device->proc_table;
+
+   for (uint32_t i = 0; i < args->bindInfoCount; i++) {
+      const VkBindSparseInfo *info = &args->pBindInfo[i];
+      if (!vkr_submit_values_fit(info->pNext, info->pWaitSemaphores,
+                                 info->waitSemaphoreCount, info->pSignalSemaphores,
+                                 info->signalSemaphoreCount)) {
+         vkr_context_set_fatal(dispatch->data);
+         return;
+      }
+   }
 
    vn_replace_vkQueueBindSparse_args_handle(args);
 
