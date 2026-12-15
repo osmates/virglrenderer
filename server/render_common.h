@@ -34,4 +34,7 @@ render_log_init(void);
 void
 render_log(const char *fmt, ...);
 
+void
+render_warn(const char *fmt, ...);
+
 #endif /* RENDER_COMMON_H */

@@ -107,11 +107,14 @@ render_state_lookup_context(uint32_t ctx_id)
 
 #ifndef ENABLE_SAME_PROCESS_RENDER_SERVER
 static void
-render_state_cb_debug_logger(UNUSED enum virgl_log_level_flags log_level,
+render_state_cb_debug_logger(enum virgl_log_level_flags log_level,
                              const char *message,
                              UNUSED void* user_data)
 {
-   render_log("%s", message);
+   if (log_level >= VIRGL_LOG_LEVEL_WARNING)
+      render_warn("%s", message);
+   else
+      render_log("%s", message);
 }
 #endif
 

@@ -67,9 +67,14 @@ vkr_context_remove_instance(struct vkr_context *ctx, struct vkr_instance *instan
 }
 
 static void
-vkr_dispatch_debug_log(UNUSED struct vn_dispatch_context *dispatch, const char *msg)
+vkr_dispatch_debug_log(struct vn_dispatch_context *dispatch, const char *msg)
 {
-   vkr_log(msg);
+   struct vkr_context *ctx = dispatch->data;
+
+   if (vkr_context_get_fatal(ctx) && !atomic_exchange(&ctx->fatal_reported, true))
+      virgl_warn("vkr: context %u ends: %s\n", ctx->ctx_id, msg);
+   else
+      vkr_log("%s", msg);
 }
 
 static void

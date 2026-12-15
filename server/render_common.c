@@ -31,3 +31,17 @@ render_log(const char *fmt, ...)
 #endif
    va_end(va);
 }
+
+void
+render_warn(const char *fmt, ...)
+{
+   va_list va;
+
+   va_start(va, fmt);
+#ifdef ENABLE_SAME_PROCESS_RENDER_SERVER
+   virgl_prefixed_logv("server", VIRGL_LOG_LEVEL_WARNING, fmt, va);
+#else
+   vsyslog(LOG_WARNING, fmt, va);
+#endif
+   va_end(va);
+}

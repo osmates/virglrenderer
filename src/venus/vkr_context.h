@@ -103,6 +103,7 @@ struct vkr_context {
    struct hash_table *resource_table;
 
    bool cs_fatal_error;
+   atomic_bool fatal_reported;
    struct vkr_cs_encoder encoder;
    struct vkr_cs_decoder decoder;
    struct vn_dispatch_context dispatch;
