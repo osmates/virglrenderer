@@ -20,6 +20,9 @@ struct vkr_image {
 };
 VKR_DEFINE_OBJECT_CAST(image, VK_OBJECT_TYPE_IMAGE, VkImage)
 
+uint32_t
+vkr_format_get_plane_count(VkFormat format);
+
 /* of a copy, a blit or a resolve */
 bool
 vkr_image_layers_fit(const struct vkr_image *img, const VkImageSubresourceLayers *layers);

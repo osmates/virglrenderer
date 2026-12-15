@@ -259,7 +259,7 @@ vkr_dispatch_vkGetImageDrmFormatModifierPropertiesEXT(
                                                           args->pProperties);
 }
 
-static uint32_t
+uint32_t
 vkr_format_get_plane_count(VkFormat format)
 {
    switch (format) {
