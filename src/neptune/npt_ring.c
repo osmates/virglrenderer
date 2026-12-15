@@ -905,17 +905,28 @@ npt_ring_wait_unpinned_locked(struct npt_context *ctx, struct npt_ring *ring)
    }
 }
 
+void
+npt_ring_stop_and_destroy(struct npt_context *ctx, struct npt_ring *ring)
+{
+   npt_ring_stop(ring);
+   mtx_lock(&ctx->ring_mutex);
+   npt_ring_wait_unpinned_locked(ctx, ring);
+   npt_ring_destroy(ring);
+   mtx_unlock(&ctx->ring_mutex);
+}
+
 /* Caller holds ctx->ring_mutex, which is dropped while waiting.  Returns
  * the ring with `ring_id`, waiting for the context path to register it
  * when the guest named it before its CREATE_RING was decoded (a queue's
  * instance ring is created asynchronously and referenced by edges and
  * releases from ring threads that run ahead of the context path).
  * Returns NULL for a ring already destroyed by DESTROY_RING, or once the
- * context is fatal. */
+ * context is fatal or the calling ring is stopped. */
 struct npt_ring *
 npt_ring_lookup_wait_locked(struct npt_context *ctx, uint64_t ring_id)
 {
    const uint64_t report_ns = 5000000000ull;
+   const struct npt_ring *self = npt_ring_current();
    uint64_t next_report = npt_ring_now() + report_ns;
    for (;;) {
       list_for_each_entry(struct npt_ring, r, &ctx->rings, head) {
@@ -926,7 +937,7 @@ npt_ring_lookup_wait_locked(struct npt_context *ctx, uint64_t ring_id)
          if (ctx->destroyed_ring_ids[i] == ring_id)
             return NULL;
       }
-      if (ctx->cs_fatal_error)
+      if (ctx->cs_fatal_error || (self && !self->started))
          return NULL;
       npt_cnd_wait_rel_ns(&ctx->ring_cond, &ctx->ring_mutex,
                           10ull * 1000 * 1000);

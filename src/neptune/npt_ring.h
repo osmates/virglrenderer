@@ -218,6 +218,10 @@ npt_ring_unpin(struct npt_ring *ring);
 void
 npt_ring_wait_unpinned_locked(struct npt_context *ctx, struct npt_ring *ring);
 
+/* Teardown of a ring the guest sent no DESTROY_RING for. */
+void
+npt_ring_stop_and_destroy(struct npt_context *ctx, struct npt_ring *ring);
+
 struct npt_ring *
 npt_ring_lookup_wait_locked(struct npt_context *ctx, uint64_t ring_id);
 

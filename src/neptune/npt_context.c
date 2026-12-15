@@ -1911,11 +1911,8 @@ npt_context_destroy(struct npt_context *ctx)
     * mid-teardown. */
    npt_context_ring_monitor_fini(ctx);
 
-   /* Context destruction is single-threaded; no ring_mutex needed. */
-   list_for_each_entry_safe (struct npt_ring, ring, &ctx->rings, head) {
-      npt_ring_stop(ring);
-      npt_ring_destroy(ring);
-   }
+   list_for_each_entry_safe (struct npt_ring, ring, &ctx->rings, head)
+      npt_ring_stop_and_destroy(ctx, ring);
 
    for (uint32_t i = 0; i < ARRAY_SIZE(ctx->sync_queues); i++) {
       if (ctx->sync_queues[i]) {
@@ -2679,10 +2676,8 @@ npt_context_destroy_resource(struct npt_context *ctx, uint32_t res_id)
    }
    mtx_unlock(&ctx->ring_mutex);
 
-   list_for_each_entry_safe (struct npt_ring, ring, &doomed, head) {
-      npt_ring_stop(ring);
-      npt_ring_destroy(ring);
-   }
+   list_for_each_entry_safe (struct npt_ring, ring, &doomed, head)
+      npt_ring_stop_and_destroy(ctx, ring);
 
    /* A D3D12 heap import, or a MAP/UNMAP copy on a ring thread, still
     * uses this mapping, so munmapping it now is a use-after-free.  Park
