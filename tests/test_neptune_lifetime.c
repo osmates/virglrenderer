@@ -450,7 +450,21 @@ test_query_poll_outlives_its_context(void)
    npt_feedback_query_register(ctx, 21, DATA_SHM_ID, 0, 4);
    EXPECT(atomic_load(&freed));
 
-   npt_context_destroy(ctx);
+   for (int unregister = 0; unregister < 2; unregister++) {
+      ended_on = new_fake(context_vtbl, false);
+      npt_context_register_object(ctx, 20, ended_on,
+                                  NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+      npt_feedback_query_mark_end(ctx, ended_on, query);
+      npt_context_release_object_ordered(ctx, 20, NULL, 0);
+      atomic_store(&freed, 0);
+      if (!unregister) {
+         npt_feedback_unregister(ctx, 21);
+         npt_feedback_query_register(ctx, 21, DATA_SHM_ID, 0, 4);
+      } else {
+         npt_context_destroy(ctx);
+      }
+      EXPECT(atomic_load(&freed));
+   }
    return 1;
 }
 

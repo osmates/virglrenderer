@@ -65,17 +65,19 @@ npt_feedback_fini(struct npt_context *ctx)
       return;
 
    mtx_lock(&st->mutex);
-   hash_table_foreach(st->table, e) {
+   struct hash_table *table = st->table;
+   st->table = NULL;
+   list_inithead(&st->pending);
+   st->pending_count = 0;
+   mtx_unlock(&st->mutex);
+
+   hash_table_foreach(table, e) {
       struct npt_feedback_entry *entry = e->data;
       if (entry->host_ctx)
          npt_com_release(entry->host_ctx);
       free(entry);
    }
-   _mesa_hash_table_destroy(st->table, NULL);
-   st->table = NULL;
-   list_inithead(&st->pending);
-   st->pending_count = 0;
-   mtx_unlock(&st->mutex);
+   _mesa_hash_table_destroy(table, NULL);
    mtx_destroy(&st->mutex);
 }
 
