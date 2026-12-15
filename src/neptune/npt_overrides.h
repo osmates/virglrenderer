@@ -52,6 +52,20 @@ npt_override_ID3D12Device_CreateComputePipelineState(
    struct npt_command_ID3D12Device_CreateComputePipelineState *args,
    PFN_ID3D12Device_CreateComputePipelineState original);
 
+/* Map and Unmap refusals (npt_overrides_map.c). */
+extern struct npt_dispatch_id3d12resource_overrides
+   npt_id3d12resource_overrides;
+HRESULT
+npt_override_ID3D11DeviceContext_Map(
+   struct npt_dispatch_context *ctx,
+   struct npt_command_ID3D11DeviceContext_Map *args,
+   PFN_ID3D11DeviceContext_Map original);
+void
+npt_override_ID3D11DeviceContext_Unmap(
+   struct npt_dispatch_context *ctx,
+   struct npt_command_ID3D11DeviceContext_Unmap *args,
+   PFN_ID3D11DeviceContext_Unmap original);
+
 /* Hooks Begin/End on the immediate context to maintain the per-query
  * pending list. */
 extern struct npt_dispatch_id3d11devicecontext_overrides

@@ -58,4 +58,6 @@ struct npt_dispatch_id3d11devicecontext_overrides
 npt_query_dc_overrides = {
    .End = npt_override_DC_End,
    .GetData = npt_override_DC_GetData,
+   .Map = npt_override_ID3D11DeviceContext_Map,
+   .Unmap = npt_override_ID3D11DeviceContext_Unmap,
 };

@@ -367,7 +367,6 @@ test_d3d11_call_takes_its_own_devices_objects(void)
       void (*args)(struct args *, uint64_t);
       uint64_t id;
    } calls[] = {
-      { COM(ID3D11DeviceContext, Map), map_args, BUFFER },
       { COM(ID3D11DeviceContext, DrawInstancedIndirect), draw_args, BUFFER },
       { COM(ID3D11DeviceContext, PSSetConstantBuffers), bind_args, BUFFER },
       { COM(ID3D11DeviceContext, CopyResource), copy_args, BUFFER },
@@ -532,10 +531,56 @@ test_unknown_object_has_its_device(void)
 
    for (int i = 0; i < 2; i++) {
       struct args a = { 0 };
-      map_args(&a, BUFFER + i);
-      EXPECT(takes(ctx, &context, CONTEXT, COM(ID3D11DeviceContext, Map),
+      draw_args(&a, BUFFER + i);
+      EXPECT(takes(ctx, &context, CONTEXT,
+                   COM(ID3D11DeviceContext, DrawInstancedIndirect),
                    &a) == !i);
    }
+
+   npt_context_destroy(ctx);
+   return 1;
+}
+
+/* MAP_RESOURCE is the only way to a mapping: Map's own reply would carry the
+ * host address of one. */
+static int
+test_map_calls_refused(void)
+{
+   struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+   EXPECT(ctx);
+   struct fake device = FAKE(&NPT_IID_ID3D11Device);
+   struct fake device12 = FAKE(&NPT_IID_ID3D12Device);
+   struct fake context = CHILD(child11_vtbl, &device,
+                               &NPT_IID_ID3D11DeviceChild);
+   struct fake buffer = context;
+   struct fake resource = CHILD(child_vtbl, &device12,
+                                &NPT_IID_ID3D12DeviceChild);
+   npt_context_register_object(ctx, CONTEXT, &context,
+                               NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+   npt_context_register_object(ctx, BUFFER, &buffer,
+                               NPT_OBJECT_TYPE_ID3D11BUFFER);
+   npt_context_register_object(ctx, TEXTURE, &resource,
+                               NPT_OBJECT_TYPE_ID3D12RESOURCE);
+
+   struct args map11 = { 0 }, unmap11 = { 0 }, map12 = { 0 };
+   map_args(&map11, BUFFER);
+   draw_args(&unmap11, BUFFER);
+   put_u32(&map12, 0);
+   put_u64(&map12, 0);
+   EXPECT(!takes(ctx, &context, CONTEXT, COM(ID3D11DeviceContext, Map),
+                 &map11));
+   EXPECT(!takes(ctx, &context, CONTEXT, COM(ID3D11DeviceContext, Unmap),
+                 &unmap11));
+   EXPECT(!takes(ctx, &resource, TEXTURE, COM(ID3D12Resource, Map), &map12));
+   EXPECT(!takes(ctx, &resource, TEXTURE, COM(ID3D12Resource, Unmap),
+                 &map12));
+
+   /* Refused, not malformed: the same objects still take other calls. */
+   const struct args none = { 0 };
+   EXPECT(takes(ctx, &context, CONTEXT,
+                COM(ID3D11DeviceContext, DrawInstancedIndirect), &unmap11));
+   EXPECT(takes(ctx, &resource, TEXTURE,
+                COM(ID3D12Resource, GetGPUVirtualAddress), &none));
 
    npt_context_destroy(ctx);
    return 1;
@@ -555,6 +600,7 @@ main(void)
    RUN_TEST(test_d3d12_call_takes_its_own_devices_objects);
    RUN_TEST(test_objects_of_no_device);
    RUN_TEST(test_unknown_object_has_its_device);
+   RUN_TEST(test_map_calls_refused);
    printf("%d/%d passed\n", tests_run - tests_failed, tests_run);
    return tests_failed ? 1 : 0;
 }
