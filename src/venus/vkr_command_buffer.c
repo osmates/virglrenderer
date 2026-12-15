@@ -438,6 +438,9 @@ static void
 vkr_dispatch_vkCmdDrawIndirect(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdDrawIndirect *args)
 {
+   VKR_CMD_REQUIRE(args->drawCount <=
+                   vkr_cmd_limits(args->commandBuffer)->maxDrawIndirectCount);
+
    VKR_CMD_CALL(CmdDrawIndirect, args, args->buffer, args->offset, args->drawCount,
                 args->stride);
 }
@@ -446,6 +449,9 @@ static void
 vkr_dispatch_vkCmdDrawIndexedIndirect(struct vn_dispatch_context *dispatch,
                                       struct vn_command_vkCmdDrawIndexedIndirect *args)
 {
+   VKR_CMD_REQUIRE(args->drawCount <=
+                   vkr_cmd_limits(args->commandBuffer)->maxDrawIndirectCount);
+
    VKR_CMD_CALL(CmdDrawIndexedIndirect, args, args->buffer, args->offset, args->drawCount,
                 args->stride);
 }
@@ -842,6 +848,10 @@ static void
 vkr_dispatch_vkCmdDrawIndirectCount(struct vn_dispatch_context *dispatch,
                                     struct vn_command_vkCmdDrawIndirectCount *args)
 {
+   /* valid count buffers stay under the limit, the maximum may be past it */
+   args->maxDrawCount =
+      MIN2(args->maxDrawCount, vkr_cmd_limits(args->commandBuffer)->maxDrawIndirectCount);
+
    VKR_CMD_CALL(CmdDrawIndirectCount, args, args->buffer, args->offset, args->countBuffer,
                 args->countBufferOffset, args->maxDrawCount, args->stride);
 }
@@ -851,6 +861,9 @@ vkr_dispatch_vkCmdDrawIndexedIndirectCount(
    struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdDrawIndexedIndirectCount *args)
 {
+   args->maxDrawCount =
+      MIN2(args->maxDrawCount, vkr_cmd_limits(args->commandBuffer)->maxDrawIndirectCount);
+
    VKR_CMD_CALL(CmdDrawIndexedIndirectCount, args, args->buffer, args->offset,
                 args->countBuffer, args->countBufferOffset, args->maxDrawCount,
                 args->stride);
@@ -1570,6 +1583,9 @@ vkr_dispatch_vkCmdDrawMeshTasksIndirectEXT(
    struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdDrawMeshTasksIndirectEXT *args)
 {
+   VKR_CMD_REQUIRE(args->drawCount <=
+                   vkr_cmd_limits(args->commandBuffer)->maxDrawIndirectCount);
+
    VKR_CMD_CALL(CmdDrawMeshTasksIndirectEXT, args, args->buffer, args->offset,
                 args->drawCount, args->stride);
 }
@@ -1579,6 +1595,9 @@ vkr_dispatch_vkCmdDrawMeshTasksIndirectCountEXT(
    struct vn_dispatch_context *dispatch,
    struct vn_command_vkCmdDrawMeshTasksIndirectCountEXT *args)
 {
+   args->maxDrawCount =
+      MIN2(args->maxDrawCount, vkr_cmd_limits(args->commandBuffer)->maxDrawIndirectCount);
+
    VKR_CMD_CALL(CmdDrawMeshTasksIndirectCountEXT, args, args->buffer, args->offset,
                 args->countBuffer, args->countBufferOffset, args->maxDrawCount,
                 args->stride);
