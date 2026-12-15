@@ -606,6 +606,27 @@ test_map_d3d11_texture_bounded_by_pitches(void)
 }
 
 static int
+test_map_d3d11_texture_past_32_bits(void)
+{
+   struct npt_context *ctx = make_context();
+   EXPECT(ctx);
+   struct fake *dc = fake_new(ctx11_vtbl, 0);
+   struct fake *tex = texture11(16384, 16384, 2, SHM_SIZE);
+   tex->row_pitch = 262144;
+   npt_context_register_object(ctx, 20, dc, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+   npt_context_register_object(ctx, 23, tex, NPT_OBJECT_TYPE_ID3D11TEXTURE2D);
+
+   uint32_t mapped_size = 0;
+   EXPECT(map(ctx, 20, 23, NPT_MAP_ACCESS_WRITE, SHM_SIZE, 16384,
+              &mapped_size) == NPT_E_INVALIDARG);
+
+   npt_context_destroy(ctx);
+   fake_free(tex);
+   fake_free(dc);
+   return 1;
+}
+
+static int
 test_map_outlives_release(void)
 {
    struct npt_context *ctx = make_context();
@@ -649,6 +670,7 @@ main(void)
    RUN_TEST(test_map_d3d12_buffer_bounded_by_width);
    RUN_TEST(test_map_d3d12_texture_refused);
    RUN_TEST(test_map_d3d11_texture_bounded_by_pitches);
+   RUN_TEST(test_map_d3d11_texture_past_32_bits);
    RUN_TEST(test_map_outlives_release);
    printf("%d/%d passed\n", tests_run - tests_failed, tests_run);
    return tests_failed ? 1 : 0;

@@ -59,11 +59,18 @@ struct npt_subresource_shape {
    uint32_t depth;
 };
 
+/* D3D's largest texture extent, and its largest depth or array. */
+#define NPT_MAX_TEXTURE_EXTENT 16384u
+#define NPT_MAX_TEXTURE_LAYERS 2048u
+
 static bool
 npt_texture_shape(struct npt_subresource_shape *out, uint32_t format,
                   uint64_t w, uint32_t h, uint32_t d, uint32_t mips,
                   uint32_t layers, uint32_t subresource)
 {
+   if (w > NPT_MAX_TEXTURE_EXTENT || h > NPT_MAX_TEXTURE_EXTENT ||
+       d > NPT_MAX_TEXTURE_LAYERS || layers > NPT_MAX_TEXTURE_LAYERS)
+      return false;
    if (!mips)
       mips = npt_full_mip_count(w, h, d);
    const uint32_t mip = subresource % mips;
@@ -424,7 +431,9 @@ npt_sync_map_take(struct npt_context *ctx, uint64_t resource_id,
    return taken;
 }
 
-/* The bytes at pData the backend's Map made valid for this subresource. */
+/* The bytes at pData the backend's Map made valid for this subresource, by
+ * the pitches that Map returned.  A backend that sizes its memory in 32 bits
+ * has less than that behind a mapping of 4 GiB or more, so it has none. */
 static bool
 npt_mapped_extent(const struct npt_subresource_shape *shape,
                   const D3D11_MAPPED_SUBRESOURCE *mapped, uint64_t *out)
@@ -438,7 +447,7 @@ npt_mapped_extent(const struct npt_subresource_shape *shape,
       return false;
    *out = (uint64_t)(shape->depth - 1) * mapped->DepthPitch +
           npt_block_rows(&l, shape->height) * mapped->RowPitch;
-   return true;
+   return *out <= UINT32_MAX;
 }
 
 static void
@@ -586,12 +595,12 @@ npt_resource_map_pinned(struct npt_context *ctx,
    }
 
    uint64_t mapped_extent;
-   if (!npt_mapped_extent(&shape, &mapped, &mapped_extent)) {
+   if (!mapped.pData || !npt_mapped_extent(&shape, &mapped, &mapped_extent)) {
       npt_resource_backend_unmap(imm_ctx, resource, subresource);
       if (npt_resource_log_refusal())
-         npt_log("map_resource: resource 0x%" PRIx64 " sub %u has format "
-                 "%u of no known layout, refused", resource_id, subresource,
-                 shape.format);
+         npt_log("map_resource: resource 0x%" PRIx64 " sub %u of format %u "
+                 "has no mapping the host can bound, refused", resource_id,
+                 subresource, shape.format);
       return NPT_E_INVALIDARG;
    }
 
