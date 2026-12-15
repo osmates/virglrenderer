@@ -69,6 +69,8 @@ struct peer {
 
 static int server_fds[2] = { -1, -1 };
 static int made_context_fd = -1;
+/* the proxy's end, kept open until the proxy has it */
+static _Atomic int sent_context_fd = -1;
 static atomic_bool server_silent;
 static atomic_int retired_fences;
 
@@ -157,9 +159,9 @@ server_thread(UNUSED void *arg)
       const int one = 1;
       setsockopt(fds[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
       made_context_fd = fds[0];
+      sent_context_fd = fds[1];
       const struct render_client_op_create_context_reply reply = { .ok = true };
       send_framed(server_fds[1], &reply, sizeof(reply), sizeof(reply), &fds[1], 1);
-      close(fds[1]);
    }
    return NULL;
 }
@@ -190,6 +192,9 @@ peer_make(struct peer *peer)
 {
    static uint32_t next_id = 1;
    peer->base = proxy_context_create(next_id++, VIRTGPU_DRM_CAPSET_NEPTUNE, 4, "test");
+   const int sent_fd = atomic_exchange(&sent_context_fd, -1);
+   if (sent_fd >= 0)
+      close(sent_fd);
    if (!peer->base)
       return false;
    peer->base->fence_retire = fence_retire;
