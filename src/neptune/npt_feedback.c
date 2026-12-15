@@ -226,7 +226,8 @@ npt_feedback_slot_ptr(struct npt_resource *res, uint32_t offset, uint32_t size)
 
 /* Forward decls for the type dispatch below. */
 static bool
-npt_feedback_query_poll_one(struct npt_feedback_entry *entry,
+npt_feedback_query_poll_one(struct npt_context *ctx,
+                            struct npt_feedback_entry *entry,
                             struct npt_query_feedback_slot *slot);
 static bool
 npt_feedback_fence_poll_one(struct npt_feedback_entry *entry,
@@ -245,7 +246,7 @@ npt_feedback_poll_one(struct npt_context *ctx, struct npt_feedback_entry *entry)
    void *slot = npt_feedback_slot_ptr(res, entry->fb_offset, entry->slot_size);
    if (slot)
       done = entry->type == NPT_FEEDBACK_TYPE_QUERY
-                ? npt_feedback_query_poll_one(entry, slot)
+                ? npt_feedback_query_poll_one(ctx, entry, slot)
                 : npt_feedback_fence_poll_one(entry, slot);
 
    npt_context_unpin_resource(ctx, res);
@@ -326,7 +327,8 @@ npt_feedback_poll_interval(struct npt_context *ctx, uint64_t min_interval_ns)
 
 /* Caller holds feedback state lock. */
 static bool
-npt_feedback_query_poll_one(struct npt_feedback_entry *entry,
+npt_feedback_query_poll_one(struct npt_context *ctx,
+                            struct npt_feedback_entry *entry,
                             struct npt_query_feedback_slot *slot)
 {
    if (!entry->host_ctx || !entry->host_obj)
