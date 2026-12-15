@@ -609,7 +609,7 @@ ring_init(struct ring *r, struct npt_context *ctx)
    memset(r, 0, sizeof(*r));
    r->ctx = ctx;
    npt_cs_decoder_init(&r->dec, &r->fatal);
-   npt_cs_encoder_init(&r->enc, &r->fatal);
+   npt_cs_encoder_init(&r->enc, ctx, &r->fatal);
    r->dispatch = ctx->dispatch;
    r->dispatch.decoder = &r->dec;
    r->dispatch.encoder = &r->enc;

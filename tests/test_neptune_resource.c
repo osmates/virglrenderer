@@ -4,7 +4,7 @@
  *
  * RESOURCE_UPDATE, MAP and UNMAP against fake D3D objects: the payload
  * must cover what the backend reads, a copy stays inside what the
- * backend mapped, and a mapping outlives a release of its resource.
+ * backend mapped, and a release ends what the resource left mapped.
  */
 
 #include "config.h"
@@ -62,6 +62,8 @@ struct fake {
    int writes;
    int unmaps;
    size_t renames;   /* bytes a discard frees and takes anew, or 0 */
+   int device;
+   int maps;
 };
 
 static HRESULT NPT_STDMETHODCALLTYPE
@@ -127,6 +129,23 @@ res12_write(void *self, UINT sub, const D3D12_BOX *box, const void *src,
    return 0;
 }
 
+static void *const device11_vtbl[] = {
+   [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
+   [2] = (void *)fake_release,
+};
+
+static struct fake devices[2] = {
+   { .vtbl = device11_vtbl, .refs = 1 }, { .vtbl = device11_vtbl, .refs = 1 },
+};
+
+static void NPT_STDMETHODCALLTYPE
+child11_get_device(void *self, ID3D11Device **out)
+{
+   struct fake *device = &devices[((struct fake *)self)->device];
+   fake_add_ref(device);
+   *out = (ID3D11Device *)device;
+}
+
 static void NPT_STDMETHODCALLTYPE
 res11_get_type(void *self, D3D11_RESOURCE_DIMENSION *out)
 {
@@ -153,6 +172,7 @@ ctx11_map(void *self, void *res, UINT sub, D3D11_MAP type, UINT flags,
    (void)sub;
    (void)flags;
    struct fake *r = res;
+   r->maps++;
    if (r->renames && type == D3D11_MAP_WRITE_DISCARD) {
       uint8_t *mem = malloc(r->renames);
       memset(mem, CANARY, r->renames);
@@ -204,6 +224,7 @@ static void *const res12_vtbl[] = {
 static void *const buffer11_vtbl[] = {
    [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
    [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D11DeviceChild_GetDevice] = (void *)child11_get_device,
    [NPT_VTBL_ID3D11Resource_GetType] = (void *)res11_get_type,
    [NPT_VTBL_ID3D11Buffer_GetDesc] = (void *)buffer11_get_desc,
 };
@@ -211,6 +232,7 @@ static void *const buffer11_vtbl[] = {
 static void *const tex11_vtbl[] = {
    [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
    [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D11DeviceChild_GetDevice] = (void *)child11_get_device,
    [NPT_VTBL_ID3D11Resource_GetType] = (void *)res11_get_type,
    [NPT_VTBL_ID3D11Texture2D_GetDesc] = (void *)tex11_get_desc,
 };
@@ -218,6 +240,7 @@ static void *const tex11_vtbl[] = {
 static void *const ctx11_vtbl[] = {
    [0] = (void *)fake_qi, [1] = (void *)fake_add_ref,
    [2] = (void *)fake_release,
+   [NPT_VTBL_ID3D11DeviceChild_GetDevice] = (void *)child11_get_device,
    [NPT_VTBL_ID3D11DeviceContext_Map] = (void *)ctx11_map,
    [NPT_VTBL_ID3D11DeviceContext_Unmap] = (void *)ctx11_unmap,
    [NPT_VTBL_ID3D11DeviceContext_UpdateSubresource] = (void *)ctx11_update,
@@ -698,33 +721,72 @@ test_unmap_window_past_the_memory(void)
    return 1;
 }
 
+/* A persistent map sees no UNMAP: the release is all that ends it. */
 static int
-test_map_outlives_release(void)
+test_release_ends_the_mapping(void)
 {
    struct npt_context *ctx = make_context();
    EXPECT(ctx);
-   struct fake *a = buffer12(4096, 8192);
-   struct fake *b = buffer12(4096, 8192);
-   npt_context_register_object(ctx, 32, a, NPT_OBJECT_TYPE_ID3D12RESOURCE);
+   for (int persistent = 0; persistent < 2; persistent++) {
+      struct fake *a = buffer12(4096, 8192);
+      struct fake *b = buffer12(4096, 8192);
+      npt_context_register_object(ctx, 32, a, NPT_OBJECT_TYPE_ID3D12RESOURCE);
+
+      uint32_t mapped_size = 0;
+      EXPECT(map(ctx, 0, 32, NPT_MAP_ACCESS_WRITE |
+                 (persistent ? NPT_MAP_ACCESS_PERSISTENT : 0), 4096, 0,
+                 &mapped_size) == NPT_S_OK);
+      npt_context_release_object_ordered(ctx, 32, NULL, 0);
+      EXPECT(a->destroyed);
+      EXPECT(ctx->sync_maps.count == 0);
+
+      /* The id now names another buffer, which is not mapped. */
+      npt_context_register_object(ctx, 32, b, NPT_OBJECT_TYPE_ID3D12RESOURCE);
+      memset(shm(ctx), 0x55, SHM_SIZE);
+      EXPECT(unmap(ctx, 0, 32, 4096) != NPT_S_OK);
+      EXPECT(untouched(a->mem, 0, 8192));
+      EXPECT(untouched(b->mem, 0, 8192));
+      npt_context_release_object_ordered(ctx, 32, NULL, 0);
+      fake_free(a);
+      fake_free(b);
+   }
+   npt_context_destroy(ctx);
+   return 1;
+}
+
+static int
+test_map_through_another_device(void)
+{
+   const uint32_t access = NPT_MAP_ACCESS_WRITE | NPT_MAP_ACCESS_DISCARD;
+   struct npt_context *ctx = make_context();
+   EXPECT(ctx);
+   struct fake *dc = fake_new(ctx11_vtbl, 0);
+   struct fake *other = fake_new(ctx11_vtbl, 0);
+   struct fake *buf = fake_new(buffer11_vtbl, 4096);
+   buf->dim11 = D3D11_RESOURCE_DIMENSION_BUFFER;
+   buf->buffer11.ByteWidth = 4096;
+   other->device = 1;
+   npt_context_register_object(ctx, 20, dc, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+   npt_context_register_object(ctx, 21, other, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+   npt_context_register_object(ctx, 22, buf, NPT_OBJECT_TYPE_ID3D11BUFFER);
+   memset(shm(ctx), 0x55, SHM_SIZE);
 
    uint32_t mapped_size = 0;
-   EXPECT(map(ctx, 0, 32, NPT_MAP_ACCESS_WRITE, 4096, 0,
-              &mapped_size) == NPT_S_OK);
-   npt_context_release_object_ordered(ctx, 32, NULL, 0);
-   EXPECT(!a->destroyed);
+   EXPECT(map(ctx, 21, 22, access, 4096, 0, &mapped_size) != NPT_S_OK);
+   EXPECT(npt_resource_unmap(ctx, 21, 22, 0, SHM_ID, 0, 4096, access,
+                             NPT_MAP_RANGE_NULL, NPT_MAP_RANGE_NULL) !=
+          NPT_S_OK);
+   EXPECT(buf->maps == 0);
 
-   /* The id now names another buffer: its UNMAP must not land in the
-    * first one's mapping. */
-   npt_context_register_object(ctx, 32, b, NPT_OBJECT_TYPE_ID3D12RESOURCE);
-   memset(shm(ctx), 0x55, SHM_SIZE);
-   EXPECT(unmap(ctx, 0, 32, 4096) != NPT_S_OK);
-   EXPECT(a->destroyed);
-   EXPECT(untouched(a->mem, 0, 8192));
-   EXPECT(untouched(b->mem, 0, 8192));
+   EXPECT(map(ctx, 20, 22, access, 4096, 0, &mapped_size) == NPT_S_OK);
+   EXPECT(unmap(ctx, 21, 22, 4096) != NPT_S_OK);
+   EXPECT(buf->maps == 1);
+   EXPECT(untouched(buf->mem, 0, 4096));
 
    npt_context_destroy(ctx);
-   fake_free(a);
-   fake_free(b);
+   fake_free(buf);
+   fake_free(other);
+   fake_free(dc);
    return 1;
 }
 
@@ -745,7 +807,8 @@ main(void)
    RUN_TEST(test_map_d3d11_texture_past_32_bits);
    RUN_TEST(test_unmap_after_the_buffer_moved);
    RUN_TEST(test_unmap_window_past_the_memory);
-   RUN_TEST(test_map_outlives_release);
+   RUN_TEST(test_release_ends_the_mapping);
+   RUN_TEST(test_map_through_another_device);
    printf("%d/%d passed\n", tests_run - tests_failed, tests_run);
    return tests_failed ? 1 : 0;
 }

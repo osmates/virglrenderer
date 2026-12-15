@@ -22,6 +22,7 @@
 #include "neptune/npt_feedback.h"
 #include "neptune/npt_library.h"
 #include "neptune/npt_renderer.h"
+#include "neptune/npt_resource.h"
 #include "neptune/npt_ring.h"
 
 static int tests_run = 0;
@@ -351,6 +352,37 @@ test_ring_destroyed_under_a_seqno_wait(void)
    return 1;
 }
 
+static atomic_int ring_gone;
+
+static int
+destroy_waiter(void *arg)
+{
+   npt_ring_destroy_by_id(arg, TARGET + 1);
+   atomic_store(&ring_gone, 1);
+   return 0;
+}
+
+static int
+test_ring_destroyed_during_its_own_seqno_wait(void)
+{
+   struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+   EXPECT(ctx && make_ring(ctx, TARGET) && make_ring(ctx, TARGET + 1));
+   SEND(ctx, TARGET + 1, struct npt_cmd_wait_virtqueue_seqno, 0,
+        .header.cmd_type = TRANSPORT(RING, WAIT_VQ_SEQNO),
+        .ring_id = TARGET, .seqno = FAR);
+   usleep(3000);
+
+   thrd_t thread;
+   atomic_store(&ring_gone, 0);
+   EXPECT(thrd_create(&thread, destroy_waiter, ctx) == thrd_success);
+   EXPECT(wait_for(&ring_gone));
+   thrd_join(thread, NULL);
+   EXPECT(!ctx->cs_fatal_error);
+
+   npt_context_destroy(ctx);
+   return 1;
+}
+
 static int
 test_ring_memory_destroyed_under_a_peer_wait(void)
 {
@@ -510,6 +542,177 @@ test_object_released_under_a_call(void)
    return 1;
 }
 
+/* A dynamic buffer whose every discard frees its memory for other memory,
+ * and the device whose lock its context takes for each call. */
+#define MAP_SIZE 4096
+
+static mtx_t device_lock;
+static uint8_t *buffer_mem;
+static atomic_int discards, pause_map, paused;
+
+static HRESULT NPT_STDMETHODCALLTYPE
+same_qi(void *self, const GUID *riid, void **out)
+{
+   (void)riid;
+   *out = self;
+   return 0;
+}
+
+static uint32_t NPT_STDMETHODCALLTYPE
+same_ref(void *self)
+{
+   (void)self;
+   return 1;
+}
+
+static void NPT_STDMETHODCALLTYPE
+device_enter(void *self)
+{
+   (void)self;
+   mtx_lock(&device_lock);
+}
+
+static void NPT_STDMETHODCALLTYPE
+device_leave(void *self)
+{
+   (void)self;
+   mtx_unlock(&device_lock);
+}
+
+static void *const device_vtbl[] = {
+   [0] = (void *)same_qi, [1] = (void *)same_ref, [2] = (void *)same_ref,
+   [NPT_VTBL_ID3D11Multithread_Enter] = (void *)device_enter,
+   [NPT_VTBL_ID3D11Multithread_Leave] = (void *)device_leave,
+};
+
+static void *const *map_device = device_vtbl;
+
+static void NPT_STDMETHODCALLTYPE
+child_get_device(void *self, ID3D11Device **out)
+{
+   (void)self;
+   *out = (ID3D11Device *)&map_device;
+}
+
+static void NPT_STDMETHODCALLTYPE
+buffer_get_type(void *self, D3D11_RESOURCE_DIMENSION *out)
+{
+   (void)self;
+   *out = D3D11_RESOURCE_DIMENSION_BUFFER;
+}
+
+static void NPT_STDMETHODCALLTYPE
+buffer_get_desc(void *self, D3D11_BUFFER_DESC *out)
+{
+   (void)self;
+   *out = (D3D11_BUFFER_DESC){ .ByteWidth = MAP_SIZE };
+}
+
+static HRESULT NPT_STDMETHODCALLTYPE
+buffer_map(void *self, void *res, UINT sub, D3D11_MAP type, UINT flags,
+           D3D11_MAPPED_SUBRESOURCE *out)
+{
+   (void)self;
+   (void)res;
+   (void)sub;
+   (void)flags;
+   mtx_lock(&device_lock);
+   if (type == D3D11_MAP_WRITE_DISCARD) {
+      free(buffer_mem);
+      buffer_mem = malloc(MAP_SIZE);
+      atomic_fetch_add(&discards, 1);
+   }
+   out->pData = buffer_mem;
+   out->RowPitch = out->DepthPitch = MAP_SIZE;
+   mtx_unlock(&device_lock);
+
+   /* Another ring gets 50 ms to discard before the copy into this. */
+   const int seen = atomic_load(&discards);
+   if (atomic_exchange(&pause_map, 0)) {
+      atomic_store(&paused, 1);
+      for (int i = 0; i < 500 && atomic_load(&discards) == seen; i++)
+         usleep(100);
+   }
+   return 0;
+}
+
+static void NPT_STDMETHODCALLTYPE
+buffer_unmap(void *self, void *res, UINT sub)
+{
+   (void)self;
+   (void)res;
+   (void)sub;
+}
+
+static void *const map_buffer_vtbl[] = {
+   [0] = (void *)same_qi, [1] = (void *)same_ref, [2] = (void *)same_ref,
+   [NPT_VTBL_ID3D11DeviceChild_GetDevice] = (void *)child_get_device,
+   [NPT_VTBL_ID3D11Resource_GetType] = (void *)buffer_get_type,
+   [NPT_VTBL_ID3D11Buffer_GetDesc] = (void *)buffer_get_desc,
+};
+
+static void *const map_context_vtbl[] = {
+   [0] = (void *)same_qi, [1] = (void *)same_ref, [2] = (void *)same_ref,
+   [NPT_VTBL_ID3D11DeviceChild_GetDevice] = (void *)child_get_device,
+   [NPT_VTBL_ID3D11DeviceContext_Map] = (void *)buffer_map,
+   [NPT_VTBL_ID3D11DeviceContext_Unmap] = (void *)buffer_unmap,
+};
+
+static bool
+wait_drained(struct npt_context *ctx, uint32_t ring_id)
+{
+   const struct npt_ring *ring = npt_ring_find_by_id(ctx, ring_id);
+   for (int i = 0; i < 50000 &&
+        npt_ring_load_head(ring) != npt_ring_load_tail(ring); i++)
+      usleep(100);
+   return npt_ring_load_head(ring) == npt_ring_load_tail(ring);
+}
+
+#define SEND_UNMAP(ctx, ring_id, access)                 \
+   SEND(ctx, ring_id, struct npt_cmd_unmap_resource, 0,  \
+        .header.cmd_type = TRANSPORT(RESOURCE, UNMAP),   \
+        .context_id = 20, .resource_id = 21,             \
+        .shmem_res_id = DATA_SHM_ID, .byte_size = MAP_SIZE, \
+        .access_flags = (access))
+
+static int
+test_unmap_while_another_ring_discards(void)
+{
+   const uint32_t discard = NPT_MAP_ACCESS_WRITE | NPT_MAP_ACCESS_DISCARD;
+   static void *const *context = map_context_vtbl;
+   static void *const *buffer = map_buffer_vtbl;
+   struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+   EXPECT(ctx && make_ring(ctx, TARGET) && make_ring(ctx, TARGET + 1) &&
+          make_shm(ctx, DATA_SHM_ID));
+   mtx_init(&device_lock, mtx_plain | mtx_recursive);
+   buffer_mem = malloc(MAP_SIZE);
+   npt_context_register_object(ctx, 20, &context,
+                               NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+   npt_context_register_object(ctx, 21, &buffer,
+                               NPT_OBJECT_TYPE_ID3D11BUFFER);
+
+   for (int paired = 0; paired < 2; paired++) {
+      uint32_t row_pitch, depth_pitch, mapped_size, cookie;
+      if (paired)
+         EXPECT(npt_resource_map(ctx, 20, 21, 0, discard, 0, DATA_SHM_ID,
+                                 NPT_MAP_RANGE_NULL, NPT_MAP_RANGE_NULL,
+                                 MAP_SIZE, 0, 0, 0, &row_pitch, &depth_pitch,
+                                 &mapped_size, &cookie) == NPT_S_OK);
+      atomic_store(&paused, 0);
+      atomic_store(&pause_map, 1);
+      SEND_UNMAP(ctx, TARGET, paired ? 0 : discard);
+      EXPECT(wait_for(&paused));
+      SEND_UNMAP(ctx, TARGET + 1, discard);
+      EXPECT(wait_drained(ctx, TARGET) && wait_drained(ctx, TARGET + 1));
+   }
+   EXPECT(atomic_load(&discards) == 4);
+
+   npt_context_destroy(ctx);
+   free(buffer_mem);
+   mtx_destroy(&device_lock);
+   return 1;
+}
+
 static int
 test_reply_stream_set_while_its_memory_goes(void)
 {
@@ -561,11 +764,13 @@ main(void)
    printf("neptune lifetime tests:\n");
    RUN_TEST(test_event_released_more_than_registered);
    RUN_TEST(test_ring_destroyed_under_a_seqno_wait);
+   RUN_TEST(test_ring_destroyed_during_its_own_seqno_wait);
    RUN_TEST(test_ring_memory_destroyed_under_a_peer_wait);
    RUN_TEST(test_context_destroyed_under_a_peer_wait);
    RUN_TEST(test_command_stream_outlives_its_memory);
    RUN_TEST(test_feedback_poll_outlives_its_slot);
    RUN_TEST(test_query_poll_outlives_its_context);
+   RUN_TEST(test_unmap_while_another_ring_discards);
    RUN_TEST(test_reply_stream_set_while_its_memory_goes);
    RUN_TEST(test_object_released_under_a_call);
    printf("%d/%d passed\n", tests_run - tests_failed, tests_run);
