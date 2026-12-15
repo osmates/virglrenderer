@@ -144,6 +144,7 @@ neptune_sources = [
    'neptune/npt_overrides_d3d12_device.c',
    'neptune/npt_overrides_d3d12_pipeline.c',
    'neptune/npt_overrides_d3d12_fence.c',
+   'neptune/npt_overrides_d3d11_multithread.c',
    'neptune/npt_overrides_d3d12_list.c',
 ]
 

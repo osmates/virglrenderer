@@ -70,4 +70,9 @@ npt_override_ID3D12Device_CreateCommandList(
    struct npt_command_ID3D12Device_CreateCommandList *args,
    PFN_ID3D12Device_CreateCommandList original);
 
+/* Enter keeps its device context's lock until Leave
+ * (npt_overrides_d3d11_multithread.c). */
+extern struct npt_dispatch_id3d11multithread_overrides
+   npt_id3d11multithread_overrides;
+
 #endif /* NPT_OVERRIDES_H */

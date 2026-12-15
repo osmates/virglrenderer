@@ -18,29 +18,30 @@
 #include "neptune-protocol/npt_protocol_host_id3d12device.h"
 #include "neptune-protocol/npt_protocol_host_id3d12graphicscommandlist.h"
 
-static void
-npt_hold_list(struct npt_context *ctx, void *list)
+/* Holds a list or allocator a call reaches.  False when it has no lock:
+ * the call must not run. */
+static bool
+npt_hold(struct npt_context *ctx, void *obj, bool list)
 {
    struct npt_lockset *set = npt_context_lockset();
-   if (set && list)
-      npt_lockset_add_list(set, npt_context_object_lock(ctx, list, false));
+   if (!set || !obj)
+      return true;
+   struct npt_object_lock *lock = npt_context_object_lock(ctx, obj, false);
+   if (lock && (list ? npt_lockset_add_list(set, lock)
+                     : npt_lockset_add(set, lock)))
+      return true;
+   npt_log("object lock: none for %s %p, its call is refused",
+           list ? "command list" : "allocator", obj);
+   return false;
 }
 
-static void
-npt_hold(struct npt_context *ctx, void *obj)
-{
-   struct npt_lockset *set = npt_context_lockset();
-   if (set && obj)
-      npt_lockset_add(set, npt_context_object_lock(ctx, obj, false));
-}
-
+/* Points a list, held or not published yet, at the allocator a call made
+ * it record into, which the call holds. */
 static void
 npt_bind(struct npt_context *ctx, struct npt_object_lock *list, void *allocator)
 {
-   if (!list)
-      return;
    struct npt_object_lock *old = npt_object_lock_bind(
-      list, allocator ? npt_context_object_lock(ctx, allocator, false) : NULL);
+      list, npt_context_object_lock(ctx, allocator, false));
    npt_context_unref_lock(ctx, old);
 }
 
@@ -53,8 +54,11 @@ npt_override_ID3D12CommandQueue_ExecuteCommandLists(
    PFN_ID3D12CommandQueue_ExecuteCommandLists original)
 {
    struct npt_context *ctx = npt_context_from_dispatch(dctx);
-   for (UINT i = 0; i < args->NumCommandLists && args->ppCommandLists; i++)
-      npt_hold_list(ctx, args->ppCommandLists[i]);
+   for (UINT i = 0; i < args->NumCommandLists && args->ppCommandLists; i++) {
+      if (!args->ppCommandLists[i] ||
+          !npt_hold(ctx, args->ppCommandLists[i], true))
+         return;
+   }
    original(args->_self, args->NumCommandLists, args->ppCommandLists);
 }
 
@@ -65,7 +69,8 @@ npt_override_ID3D12GraphicsCommandList_Reset(
    PFN_ID3D12GraphicsCommandList_Reset original)
 {
    struct npt_context *ctx = npt_context_from_dispatch(dctx);
-   npt_hold(ctx, args->pAllocator);
+   if (!args->pAllocator || !npt_hold(ctx, args->pAllocator, false))
+      return args->ret = NPT_E_INVALIDARG;
    args->ret = original(args->_self, args->pAllocator, args->pInitialState);
    if (NPT_SUCCEEDED(args->ret))
       npt_bind(ctx, npt_context_object_lock(ctx, args->_self, false),
@@ -79,8 +84,8 @@ npt_override_ID3D12GraphicsCommandList_ExecuteBundle(
    struct npt_command_ID3D12GraphicsCommandList_ExecuteBundle *args,
    PFN_ID3D12GraphicsCommandList_ExecuteBundle original)
 {
-   npt_hold_list(npt_context_from_dispatch(dctx), args->pCommandList);
-   original(args->_self, args->pCommandList);
+   if (npt_hold(npt_context_from_dispatch(dctx), args->pCommandList, true))
+      original(args->_self, args->pCommandList);
 }
 
 /* The list starts out recording into pCommandAllocator.  It has no id yet,
@@ -92,13 +97,22 @@ npt_override_ID3D12Device_CreateCommandList(
    PFN_ID3D12Device_CreateCommandList original)
 {
    struct npt_context *ctx = npt_context_from_dispatch(dctx);
-   npt_hold(ctx, args->pCommandAllocator);
+   if (!args->pCommandAllocator ||
+       !npt_hold(ctx, args->pCommandAllocator, false))
+      return args->ret = NPT_E_INVALIDARG;
    args->ret = original(args->_self, args->nodeMask, args->type,
                         args->pCommandAllocator, args->pInitialState,
                         args->riid, args->ppCommandList);
-   if (NPT_SUCCEEDED(args->ret) && args->ppCommandList && *args->ppCommandList)
-      npt_bind(ctx, npt_context_object_lock(ctx, *args->ppCommandList, true),
-               args->pCommandAllocator);
+   if (NPT_FAILED(args->ret) || !args->ppCommandList || !*args->ppCommandList)
+      return args->ret;
+   struct npt_object_lock *list =
+      npt_context_object_lock(ctx, *args->ppCommandList, true);
+   if (!list) {
+      npt_com_release(*args->ppCommandList);
+      *args->ppCommandList = NULL;
+      return args->ret = NPT_E_OUTOFMEMORY;
+   }
+   npt_bind(ctx, list, args->pCommandAllocator);
    return args->ret;
 }
 

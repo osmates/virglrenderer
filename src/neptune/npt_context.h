@@ -336,9 +336,24 @@ struct npt_lockset *
 npt_context_lockset(void);
 
 /* Holds the lock of the object behind `obj` until the command being
- * dispatched on this thread ends. */
-void
+ * dispatched on this thread ends.  False when there is no lock to take:
+ * the caller must not call the object. */
+bool
 npt_context_hold_object(struct npt_context *ctx, void *obj);
+
+/* ID3D11Multithread::Enter on the device context `obj`: takes its lock
+ * and keeps it past the command until this ring's matching Leave.  False
+ * when the ring has no room for it, and Enter must not run. */
+bool
+npt_context_enter_object(struct npt_context *ctx, void *obj);
+
+/* Whether this ring entered `obj` and has not left it. */
+bool
+npt_context_entered(struct npt_context *ctx, void *obj);
+
+/* Ends one npt_context_enter_object of `obj` by this ring. */
+void
+npt_context_leave_object(struct npt_context *ctx, void *obj);
 
 /* Locks the object behind `obj` unless another thread holds it, for a
  * caller between commands or inside one.  False when it is busy; else

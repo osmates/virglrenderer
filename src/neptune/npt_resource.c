@@ -305,7 +305,8 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
          npt_log("resource_update: no context 0x%" PRIx64, context_id);
          return;
       }
-      npt_context_hold_object(ctx, deferred);
+      if (!npt_context_hold_object(ctx, deferred))
+         return;
       PFN_ID3D11DeviceContext_UpdateSubresource update =
          NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext_UpdateSubresource,
                            npt_com_vtable(deferred),
@@ -337,7 +338,11 @@ npt_resource_update(struct npt_context *ctx, uint64_t context_id,
       npt_com_release(device);
       return;
    }
-   npt_context_hold_object(ctx, imm_ctx);
+   if (!npt_context_hold_object(ctx, imm_ctx)) {
+      npt_com_release(imm_ctx);
+      npt_com_release(device);
+      return;
+   }
 
    PFN_ID3D11DeviceContext_UpdateSubresource update =
       NPT_COM_VTBL_FUNC(PFN_ID3D11DeviceContext_UpdateSubresource,
@@ -559,7 +564,8 @@ npt_resource_map_pinned(struct npt_context *ctx,
          npt_log("map_resource: NULL immediate context");
          return NPT_E_FAIL;
       }
-      npt_context_hold_object(ctx, imm_ctx);
+      if (!npt_context_hold_object(ctx, imm_ctx))
+         return NPT_E_FAIL;
 
       D3D11_MAP d3d11_map_type = npt_access_flags_to_d3d11_map(access_flags);
 
@@ -739,7 +745,8 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
          npt_log("unmap_resource: NULL immediate context");
          return NPT_E_FAIL;
       }
-      npt_context_hold_object(ctx, imm_ctx);
+      if (!npt_context_hold_object(ctx, imm_ctx))
+         return NPT_E_FAIL;
 
       D3D11_MAP d3d11_map_type =
          npt_access_flags_to_d3d11_map(access_flags);
@@ -822,7 +829,8 @@ npt_resource_unmap_pinned(struct npt_context *ctx,
 
    void *imm_ctx = npt_context_lookup_object(ctx, NULL, context_id,
                                               NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
-   npt_context_hold_object(ctx, imm_ctx);
+   if (!npt_context_hold_object(ctx, imm_ctx))
+      imm_ctx = NULL;
    if (imm_ctx)
       npt_resource_backend_unmap(imm_ctx, resource, subresource);
    else

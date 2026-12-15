@@ -225,6 +225,12 @@ struct npt_cs_decoder {
 
    /* Object locks held for the command being dispatched (npt_serial.h). */
    struct npt_lockset lockset;
+   /* The object a serialised command runs on, looked up once with its
+    * lock: a second lookup of self_id could meet the id released and
+    * reused for another object.  self_id is 0 outside such a command. */
+   uint64_t self_id;
+   void *self_ptr;
+   uint32_t self_type;
    /* The context's reclaim epoch when the outermost command being
     * dispatched began, 0 between commands: no object released after it
     * began is freed until it ends. */
