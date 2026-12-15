@@ -46,12 +46,14 @@ struct npt_sync_map_entry {
    uint64_t resource_id;
    uint32_t subresource;
    uint32_t access_flags;  /* NPT_MAP_ACCESS_* — decides copy direction */
+   void    *resource;      /* a ref held until the entry goes */
    void    *mapped_data;   /* host pointer returned by D3D11/12 Map */
-   uint32_t mapped_size;
+   uint32_t mapped_size;   /* within the backend's mapping */
    bool     persistent;    /* D3D12 persistent map: no Unmap expected */
    /* The Map landed on a guest shmem bound to the buffer: the guest
     * wrote it in place, so UNMAP copies nothing. */
    bool     external;
+   bool     d3d11;         /* mapped through an ID3D11DeviceContext */
 };
 
 struct npt_resource {
@@ -165,8 +167,9 @@ struct npt_context {
    uint32_t shm_cache_count;
 
    /* Active sync maps, keyed (resource_id, subresource); see
-    * npt_sync_map_entry.  Touched only from the ring thread. */
+    * npt_sync_map_entry.  Every ring maps, so `mutex` guards them. */
    struct {
+      mtx_t mutex;
       struct npt_sync_map_entry *entries;
       uint32_t count;
       uint32_t cap;

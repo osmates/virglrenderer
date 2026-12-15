@@ -1235,6 +1235,9 @@ npt_context_create(uint32_t ctx_id,
    if (mtx_init(&ctx->sync_queues_mutex, mtx_plain) != thrd_success)
       goto err_sync_queues_mutex;
 
+   if (mtx_init(&ctx->sync_maps.mutex, mtx_plain) != thrd_success)
+      goto err_sync_maps_mutex;
+
    if (!npt_event_init(ctx))
       goto err_event;
 
@@ -1295,6 +1298,8 @@ err_object_cond:
 err_object_mutex:
    npt_event_fini(ctx);
 err_event:
+   mtx_destroy(&ctx->sync_maps.mutex);
+err_sync_maps_mutex:
    mtx_destroy(&ctx->sync_queues_mutex);
 err_sync_queues_mutex:
    _mesa_hash_table_destroy(ctx->heap_import_table, NULL);
@@ -1394,7 +1399,10 @@ npt_context_destroy(struct npt_context *ctx)
    if (ctx->sync_maps.count)
       npt_log("context destroyed with %u sync map(s) still active",
               ctx->sync_maps.count);
+   for (uint32_t i = 0; i < ctx->sync_maps.count; i++)
+      npt_com_release(ctx->sync_maps.entries[i].resource);
    free(ctx->sync_maps.entries);
+   mtx_destroy(&ctx->sync_maps.mutex);
 
    hash_table_foreach(ctx->pending_blob_table, entry) {
       struct npt_pending_blob *pb = entry->data;
