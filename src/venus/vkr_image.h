@@ -12,6 +12,7 @@ struct vkr_image {
    struct vkr_object base;
 
    VkFormat format;
+   VkImageTiling tiling;
    VkExtent3D extent;
    uint32_t mip_levels;
    uint32_t array_layers;

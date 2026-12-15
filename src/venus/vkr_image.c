@@ -31,6 +31,30 @@ vkr_image_info_fits(const struct vkr_device *dev, const VkImageCreateInfo *info)
    return size <= max_size && info->mipLevels <= util_last_bit(size);
 }
 
+/* Host pointer import backs the guest's host-visible memory types, and drivers bind only
+ * linear images to a host pointer.
+ */
+static void
+vkr_image_fix_memory_types(const struct vkr_device *dev,
+                           VkImageTiling tiling,
+                           uint32_t *mem_type_bits)
+{
+   const struct vkr_physical_device *physical_dev = dev->physical_device;
+   const VkPhysicalDeviceMemoryProperties *props = &physical_dev->memory_properties;
+
+   vkr_physical_device_mem_type_spoof(physical_dev, mem_type_bits);
+   if (!physical_dev->use_host_ptr_import || tiling != VK_IMAGE_TILING_OPTIMAL)
+      return;
+
+   uint32_t imported = 0;
+   for (uint32_t i = 0; i < props->memoryTypeCount; i++) {
+      if (props->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+         imported |= 1u << i;
+   }
+   if (*mem_type_bits & ~imported)
+      *mem_type_bits &= ~imported;
+}
+
 static void
 vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
                            struct vn_command_vkCreateImage *args)
@@ -69,6 +93,7 @@ vkr_dispatch_vkCreateImage(struct vn_dispatch_context *dispatch,
       return;
 
    img->format = info->format;
+   img->tiling = info->tiling;
    img->extent = info->extent;
    img->mip_levels = info->mipLevels;
    img->array_layers = info->arrayLayers;
@@ -83,31 +108,40 @@ vkr_dispatch_vkDestroyImage(struct vn_dispatch_context *dispatch,
 
 static void
 vkr_dispatch_vkGetImageMemoryRequirements(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkGetImageMemoryRequirements *args)
 {
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vn_device_proc_table *vk = &dev->proc_table;
+   const struct vkr_image *img = vkr_image_from_handle(args->image);
+   if (!img) {
+      vkr_context_set_fatal(dispatch->data);
+      return;
+   }
 
    vn_replace_vkGetImageMemoryRequirements_args_handle(args);
    vk->GetImageMemoryRequirements(args->device, args->image, args->pMemoryRequirements);
-   vkr_physical_device_mem_type_spoof(dev->physical_device,
-                                      &args->pMemoryRequirements->memoryTypeBits);
+   vkr_image_fix_memory_types(dev, img->tiling,
+                              &args->pMemoryRequirements->memoryTypeBits);
 }
 
 static void
 vkr_dispatch_vkGetImageMemoryRequirements2(
-   UNUSED struct vn_dispatch_context *dispatch,
+   struct vn_dispatch_context *dispatch,
    struct vn_command_vkGetImageMemoryRequirements2 *args)
 {
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vn_device_proc_table *vk = &dev->proc_table;
+   const struct vkr_image *img = vkr_image_from_handle(args->pInfo->image);
+   if (!img) {
+      vkr_context_set_fatal(dispatch->data);
+      return;
+   }
 
    vn_replace_vkGetImageMemoryRequirements2_args_handle(args);
    vk->GetImageMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
-   vkr_physical_device_mem_type_spoof(
-      dev->physical_device,
-      &args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
+   vkr_image_fix_memory_types(
+      dev, img->tiling, &args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
 }
 
 static void
@@ -139,7 +173,7 @@ vkr_dispatch_vkGetImageSparseMemoryRequirements2(
 }
 
 static void
-vkr_dispatch_vkBindImageMemory(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkBindImageMemory(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkBindImageMemory *args)
 {
    struct vkr_device *dev = vkr_device_from_handle(args->device);
@@ -148,10 +182,14 @@ vkr_dispatch_vkBindImageMemory(UNUSED struct vn_dispatch_context *dispatch,
    vn_replace_vkBindImageMemory_args_handle(args);
    args->ret =
       vk->BindImageMemory(args->device, args->image, args->memory, args->memoryOffset);
+
+   /* the guest doesn't wait for the result, and would use the image */
+   if (args->ret != VK_SUCCESS)
+      vkr_context_set_fatal(dispatch->data);
 }
 
 static void
-vkr_dispatch_vkBindImageMemory2(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkBindImageMemory2(struct vn_dispatch_context *dispatch,
                                 struct vn_command_vkBindImageMemory2 *args)
 {
    struct vkr_device *dev = vkr_device_from_handle(args->device);
@@ -159,6 +197,9 @@ vkr_dispatch_vkBindImageMemory2(UNUSED struct vn_dispatch_context *dispatch,
 
    vn_replace_vkBindImageMemory2_args_handle(args);
    args->ret = vk->BindImageMemory2(args->device, args->bindInfoCount, args->pBindInfos);
+
+   if (args->ret != VK_SUCCESS)
+      vkr_context_set_fatal(dispatch->data);
 }
 
 static void
@@ -334,8 +375,8 @@ vkr_dispatch_vkGetDeviceImageMemoryRequirements(
    vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
    vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
                                         args->pMemoryRequirements);
-   vkr_physical_device_mem_type_spoof(
-      dev->physical_device,
+   vkr_image_fix_memory_types(
+      dev, args->pInfo->pCreateInfo->tiling,
       &args->pMemoryRequirements->memoryRequirements.memoryTypeBits);
 }
 
