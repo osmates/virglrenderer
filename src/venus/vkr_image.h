@@ -11,6 +11,7 @@
 struct vkr_image {
    struct vkr_object base;
 
+   VkImageType type;
    VkFormat format;
    VkImageTiling tiling;
    VkExtent3D extent;
@@ -38,6 +39,7 @@ struct vkr_sampler_ycbcr_conversion {
    struct vkr_object base;
 
    uint32_t plane_count;
+   VkFilter chroma_filter;
 };
 VKR_DEFINE_OBJECT_CAST(sampler_ycbcr_conversion,
                        VK_OBJECT_TYPE_SAMPLER_YCBCR_CONVERSION,
