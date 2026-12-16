@@ -57,13 +57,14 @@ render_server_init_poll_fds(struct render_server *srv,
 static void
 render_server_empty_disk(struct render_server *srv)
 {
-   char drained[64];
-   while (read(srv->disk_fd, drained, sizeof(drained)) > 0)
-      ;
    render_log("the container holds more than %" PRIu64 " bytes: ending every context",
               srv->disk_limit);
    render_client_end_contexts(srv->client);
    render_disk_empty();
+
+   char drained[64];
+   while (read(srv->disk_fd, drained, sizeof(drained)) > 0)
+      ;
 }
 
 #endif
@@ -223,6 +224,10 @@ render_server_parse_options(struct render_server *srv, int argc, char **argv)
       render_log("non-option arguments specified");
       return false;
    }
+
+   /* emptying the container talks to no one */
+   if (srv->empty)
+      return true;
 
    if (srv->client_fd < 0 && srv->context_args->ctx_fd < 0) {
       render_log("no socket fd specified");

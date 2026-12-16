@@ -12,12 +12,13 @@
  * and the cache folder macOS keeps for the container, where Metal and DXMT keep
  * their shader caches.  Each call refuses to act outside a container. */
 
-/* Files go; folders and links stay, as macOS made some of them with the
- * container.  Also the preferences cfprefsd keeps for the container. */
+/* Everything goes, also what a context locked and the preferences cfprefsd
+ * keeps for the container. */
 bool
 render_disk_empty(void);
 
-/* In bytes on disk, or UINT64_MAX if it can't be told. */
+/* In bytes on disk, or UINT64_MAX if a context made it impossible to tell, which
+ * is over any limit. */
 uint64_t
 render_disk_size(void);
 

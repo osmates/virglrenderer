@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <fts.h>
 #include <limits.h>
+#include <sys/acl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -18,6 +19,7 @@
 
 #include "c11/threads.h"
 
+#define RENDER_DISK_ENTRY 16384
 #define RENDER_DISK_LOOK_MS 250
 #define RENDER_DISK_FALL (256ull << 20)
 #define RENDER_DISK_MEASURE_MS 30000
@@ -81,9 +83,11 @@ render_disk_get_folders(struct render_disk_folders *folders)
    return true;
 }
 
-/* Visits every file under the folders, not following links. */
+/* In bytes on disk.  A file, folder or link counts for 16 KiB at least, so that
+ * the limit also bounds how long emptying takes.  False if a folder can't be
+ * read. */
 static bool
-render_disk_walk(const struct render_disk_folders *folders, bool remove, uint64_t *out_size)
+render_disk_measure(const struct render_disk_folders *folders, uint64_t *out_size)
 {
    char *const roots[] = { (char *)folders->home, (char *)folders->cache, (char *)folders->user,
                            (char *)folders->temp, NULL };
@@ -93,35 +97,111 @@ render_disk_walk(const struct render_disk_folders *folders, bool remove, uint64_
 
    bool ok = true;
    uint64_t size = 0;
-   while (true) {
-      errno = 0;
-      FTSENT *ent = fts_read(fts);
-      if (!ent) {
-         ok &= !errno;
-         break;
-      }
+   FTSENT *ent;
+   while ((errno = 0, ent = fts_read(fts))) {
       switch (ent->fts_info) {
-      case FTS_D:
       case FTS_DP:
-      case FTS_SL:
-      case FTS_SLNONE:
          break;
       case FTS_DNR:
       case FTS_ERR:
       case FTS_NS:
-         /* a root the container doesn't have yet */
-         ok &= ent->fts_level == FTS_ROOTLEVEL && ent->fts_errno == ENOENT;
+         /* the programs that run make and remove files meanwhile */
+         ok &= ent->fts_errno == ENOENT;
          break;
       default:
-         size += (uint64_t)ent->fts_statp->st_blocks * 512;
-         if (remove && unlink(ent->fts_accpath) && errno != ENOENT)
-            ok = false;
+         size += MAX2((uint64_t)ent->fts_statp->st_blocks * 512, RENDER_DISK_ENTRY);
          break;
       }
    }
+   ok &= !errno;
    fts_close(fts);
-   if (out_size)
-      *out_size = size;
+   *out_size = size;
+   return ok;
+}
+
+/* A context may have locked what it made.  acl_set_link_np opens the file, which
+ * the list may deny; acl_set_file follows a link, in the sandbox the context had. */
+static void
+render_disk_unlock(const char *path)
+{
+   lchflags(path, 0);
+   lchmod(path, 0700);
+   acl_t none = acl_init(1);
+   if (none) {
+      acl_set_file(path, ACL_TYPE_EXTENDED, none);
+      acl_free(none);
+   }
+}
+
+static bool
+render_disk_remove(const char *path)
+{
+   if (!remove(path) || errno == ENOENT)
+      return true;
+   render_disk_unlock(path);
+   return !remove(path) || errno == ENOENT;
+}
+
+/* Everything under the folder, not following links. */
+static bool
+render_disk_clear(const char *folder)
+{
+   char *const roots[] = { (char *)folder, NULL };
+   bool ok, again;
+   do {
+      FTS *fts = fts_open(roots, FTS_PHYSICAL | FTS_XDEV | FTS_NOCHDIR, NULL);
+      if (!fts)
+         return false;
+
+      ok = true;
+      again = false;
+      FTSENT *ent;
+      while ((errno = 0, ent = fts_read(fts))) {
+         switch (ent->fts_info) {
+         case FTS_D:
+            render_disk_unlock(ent->fts_path);
+            /* one too deep for a path moves up, and goes in the next round */
+            if (ent->fts_pathlen > PATH_MAX / 2 && ent->fts_level > 1) {
+               char up[PATH_MAX];
+               snprintf(up, sizeof(up), "%s/%08x%08x", folder, arc4random(), arc4random());
+               if (!rename(ent->fts_path, up)) {
+                  fts_set(fts, ent, FTS_SKIP);
+                  again = true;
+               }
+            }
+            break;
+         case FTS_DP:
+            if (ent->fts_level > FTS_ROOTLEVEL && !render_disk_remove(ent->fts_path))
+               ok &= errno == ENOTEMPTY;
+            break;
+         case FTS_SL:
+         case FTS_SLNONE:
+            /* App Sandbox keeps two of macOS's own in Library/Preferences */
+            render_disk_remove(ent->fts_path);
+            break;
+         case FTS_NS: {
+            struct stat st;
+            if (ent->fts_errno == ENOENT)
+               break;
+            render_disk_unlock(ent->fts_path);
+            if (lstat(ent->fts_path, &st))
+               ok = false;
+            else
+               again = true;
+            break;
+         }
+         case FTS_DNR:
+         case FTS_ERR:
+            ok &= ent->fts_errno == ENOENT;
+            break;
+         default:
+            ok &= render_disk_remove(ent->fts_path);
+            break;
+         }
+      }
+      ok &= !errno;
+      fts_close(fts);
+   } while (ok && again);
    return ok;
 }
 
@@ -169,11 +249,22 @@ render_disk_empty(void)
       return false;
 
    render_disk_forget_preferences(&folders);
-   if (!render_disk_walk(&folders, true, NULL)) {
-      render_log("failed to empty the container: %s", strerror(errno));
-      return false;
+   bool ok = render_disk_clear(folders.home);
+   ok &= render_disk_clear(folders.cache);
+   ok &= render_disk_clear(folders.user);
+   ok &= render_disk_clear(folders.temp);
+   if (!ok)
+      render_log("failed to empty the container");
+
+   /* what programs expect in a container's home */
+   static const char *const made[] = { "tmp", "Library", "Library/Caches",
+                                       "Library/Application Support", "Library/Preferences" };
+   for (size_t i = 0; i < ARRAY_SIZE(made); i++) {
+      char path[PATH_MAX];
+      snprintf(path, sizeof(path), "%s/%s", folders.home, made[i]);
+      mkdir(path, 0700);
    }
-   return true;
+   return ok;
 }
 
 uint64_t
@@ -181,7 +272,7 @@ render_disk_size(void)
 {
    struct render_disk_folders folders;
    uint64_t size;
-   if (!render_disk_get_folders(&folders) || !render_disk_walk(&folders, false, &size))
+   if (!render_disk_get_folders(&folders) || !render_disk_measure(&folders, &size))
       return UINT64_MAX;
    return size;
 }
@@ -220,11 +311,8 @@ render_disk_watch_thread(void *arg)
          continue;
 
       last_measure = now;
-      const uint64_t size = render_disk_size();
-      if (size != UINT64_MAX && size > watch->limit) {
-         if (write(watch->fd, "", 1) < 0 && errno != EAGAIN)
-            break;
-      }
+      if (render_disk_size() > watch->limit && write(watch->fd, "", 1) < 0 && errno != EAGAIN)
+         break;
       last_free = render_disk_free(watch->home);
    }
    return 0;
@@ -243,9 +331,10 @@ render_disk_watch(uint64_t limit)
       free(watch);
       return -1;
    }
-   for (int i = 0; i < 2; i++)
+   for (int i = 0; i < 2; i++) {
       fcntl(fds[i], F_SETFD, FD_CLOEXEC);
-   fcntl(fds[1], F_SETFL, O_NONBLOCK);
+      fcntl(fds[i], F_SETFL, O_NONBLOCK);
+   }
    watch->limit = limit;
    watch->fd = fds[1];
    memcpy(watch->home, folders.home, sizeof(watch->home));
