@@ -475,6 +475,7 @@ vtest_receive_fd(int socket_fd)
    struct msghdr msgh = { 0 };
    char buf[CMSG_SPACE(sizeof(int))], c;
    struct iovec iovec;
+   int flags = 0;
 
    iovec.iov_base = &c;
    iovec.iov_len = sizeof(char);
@@ -487,7 +488,11 @@ vtest_receive_fd(int socket_fd)
    msgh.msg_controllen = sizeof(buf);
    msgh.msg_flags = 0;
 
-   int size = recvmsg(socket_fd, &msgh, 0);
+#ifdef MSG_CMSG_CLOEXEC
+   flags |= MSG_CMSG_CLOEXEC;
+#endif
+
+   int size = recvmsg(socket_fd, &msgh, flags);
    if (size < 0) {
      return report_failure("recvmsg failed", -EINVAL);
    }
@@ -505,7 +510,16 @@ vtest_receive_fd(int socket_fd)
      return report_failure("invalid cmsg_type", -EINVAL);
    }
 
-   return *((int *) CMSG_DATA(cmsgh));
+   int fd = *((int *) CMSG_DATA(cmsgh));
+#ifndef MSG_CMSG_CLOEXEC
+   if (fd >= 0) {
+      int fd_flags = fcntl(fd, F_GETFD);
+      if (fd_flags >= 0)
+         fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+   }
+#endif
+
+   return fd;
 }
 
 int vtest_buf_read(struct vtest_input *input, void *buf, int size)

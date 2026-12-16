@@ -1476,8 +1476,10 @@ int virgl_renderer_resource_create_blob(const struct virgl_renderer_resource_cre
                                           args->iovecs,
                                           args->num_iovs,
                                           &blob.vulkan_info);
-      if (!res)
+      if (!res) {
+         close(blob.u.fd);
          return -ENOMEM;
+      }
    } else if (blob.ahb) {
       res = virgl_resource_create_from_ahb(args->res_handle, blob.ahb);
       if (!res)
