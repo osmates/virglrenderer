@@ -13568,6 +13568,9 @@ void vrend_renderer_fill_caps(uint32_t set, uint32_t version,
       return;
    }
 
+   /* the multisample probe binds framebuffers */
+   vrend_renderer_force_ctx_0();
+
    /* We don't want to deal with stale error states that the caller might not
     * have cleaned up propperly, so read the error state until we are okay.
     */
