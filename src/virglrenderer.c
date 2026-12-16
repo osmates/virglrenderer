@@ -612,9 +612,9 @@ int virgl_renderer_set_limits(const struct virgl_renderer_limits *limits)
    return taken ? 0 : EINVAL;
 }
 
-uint64_t virgl_renderer_count_context_memory(uint64_t bytes)
+uint64_t virgl_renderer_count_context_memory(struct virgl_renderer_context_memory *contexts, uint32_t count)
 {
-   return proxy_renderer_count_memory(bytes);
+   return proxy_renderer_count_memory(contexts, count);
 }
 
 void virgl_renderer_set_d3d12_library(const char *path)

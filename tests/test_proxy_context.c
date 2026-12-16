@@ -10,6 +10,11 @@
 
 #include "config.h"
 
+#ifdef __APPLE__
+#include <mach/mach.h>
+#undef LIST_ENTRY
+#endif
+
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -71,6 +76,8 @@ static int server_fds[2] = { -1, -1 };
 static int made_context_fd = -1;
 /* the proxy's end, kept open until the proxy has it */
 static _Atomic int sent_context_fd = -1;
+/* the process the server names for the next context */
+static atomic_int next_pid;
 static atomic_bool server_silent;
 static atomic_int retired_fences;
 
@@ -160,7 +167,7 @@ server_thread(UNUSED void *arg)
       setsockopt(fds[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
       made_context_fd = fds[0];
       sent_context_fd = fds[1];
-      const struct render_client_op_create_context_reply reply = { .ok = true };
+      const struct render_client_op_create_context_reply reply = { .ok = true, .pid = next_pid };
       send_framed(server_fds[1], &reply, sizeof(reply), sizeof(reply), &fds[1], 1);
    }
    return NULL;
@@ -270,17 +277,29 @@ answer(const struct peer *peer)
    return fd;
 }
 
+/* What the contexts hold in shared memory, with nothing else counted. */
+static uint64_t
+held(void)
+{
+   return proxy_renderer_count_memory(NULL, 0);
+}
+
+static uint64_t
+share(const struct peer *peer)
+{
+   struct render_memory_reply reply;
+   int fd_count = 0;
+   if (!ask(peer, RENDER_MEMORY_OP_SHARE, 0) ||
+       proxy_socket_recv(peer->memory_fd, &reply, sizeof(reply), MSG_WAITALL, NULL, 0,
+                         &fd_count) != sizeof(reply) || !reply.ok)
+      return UINT64_MAX;
+   return reply.share;
+}
+
 static int
 allocate(const struct peer *peer, uint64_t size)
 {
    return ask(peer, RENDER_MEMORY_OP_ALLOCATE, size) ? answer(peer) : -2;
-}
-
-/* A release has no reply: an allocation behind it is served after it. */
-static bool
-settle(const struct peer *peer)
-{
-   return allocate(peer, 0) == -1;
 }
 
 static int
@@ -294,17 +313,169 @@ test_memory_is_shared(void)
    EXPECT(fd >= 0);
    struct stat st;
    EXPECT(!fstat(fd, &st) && (uint64_t)st.st_size == 4 * page);
-   EXPECT(proxy_memory_get_held() == 4 * page);
+   EXPECT(held() == 4 * page);
    int *map = mmap(NULL, 4 * page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
    EXPECT(map != MAP_FAILED);
    EXPECT(map[0] == 0 && map[4 * page / sizeof(int) - 1] == 0);
    munmap(map, 4 * page);
    EXPECT(ftruncate(fd, 0) && errno == EINVAL);
 
-   EXPECT(ask(&peer, RENDER_MEMORY_OP_RELEASE, 3 * page + 1) && settle(&peer));
-   EXPECT(proxy_memory_get_held() == 0);
    close(fd);
+   EXPECT(held() == 0);
    peer_stop(&peer);
+   return 1;
+}
+
+/* Memory counts as long as anybody has it, whatever a context says. */
+static int
+test_memory_counts_while_anyone_has_it(void)
+{
+   const int before = open_fd_count();
+   struct peer peer;
+   EXPECT(peer_start(&peer));
+   int fd = allocate(&peer, MB);
+   EXPECT(fd >= 0);
+   EXPECT(ask(&peer, RENDER_MEMORY_OP_RELEASE, MB));
+   usleep(50000);
+   EXPECT(held() == MB);
+
+   /* a mapping without a descriptor, of any part */
+   for (int i = 0; i < 2; i++) {
+      const int page = getpagesize();
+      void *map = mmap(NULL, page, i ? PROT_READ : PROT_READ | PROT_WRITE, MAP_SHARED, fd, i * page);
+      EXPECT(map != MAP_FAILED);
+      close(fd);
+      EXPECT(held() == MB);
+      munmap(map, getpagesize());
+      EXPECT(held() == 0);
+      fd = allocate(&peer, MB);
+      EXPECT(fd >= 0);
+   }
+
+   /* a memory entry, which outlives the mapping it was made of */
+   void *map = mmap(NULL, MB, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+   memory_object_size_t entry_size = MB;
+   mach_port_t entry;
+   EXPECT(mach_make_memory_entry_64(mach_task_self(), &entry_size, (uintptr_t)map,
+                                    VM_PROT_READ | VM_PROT_WRITE, &entry,
+                                    MACH_PORT_NULL) == KERN_SUCCESS);
+   munmap(map, MB);
+   close(fd);
+   EXPECT(held() == MB);
+   mach_port_deallocate(mach_task_self(), entry);
+   EXPECT(held() == 0);
+
+   /* a message nobody took */
+   fd = allocate(&peer, MB);
+   int pair[2];
+   EXPECT(fd >= 0 && !socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+   EXPECT(send_with_fds(pair[0], "", 1, &fd, 1));
+   close(fd);
+   EXPECT(held() == MB);
+   close(pair[0]);
+   close(pair[1]);
+   for (int i = 0; i < 100 && held(); i++)
+      usleep(10000);
+   EXPECT(held() == 0);
+
+   /* a release alone has the proxy look, without a count */
+   fd = allocate(&peer, MB);
+   const int open = open_fd_count();
+   close(fd);
+   EXPECT(ask(&peer, RENDER_MEMORY_OP_RELEASE, MB));
+   for (int i = 0; i < 100 && open_fd_count() > open - 2; i++)
+      usleep(10000);
+   EXPECT(open_fd_count() == open - 2);
+   peer_stop(&peer);
+   EXPECT(open_fd_count() == before);
+   return 1;
+}
+
+/* Each process's shared memory, and what is left of a context that ended. */
+static int
+test_memory_is_told_per_process(void)
+{
+   struct peer a, b;
+   next_pid = 100;
+   EXPECT(peer_start(&a));
+   next_pid = 200;
+   EXPECT(peer_start(&b));
+   next_pid = 0;
+   const int first = allocate(&a, 2 * MB);
+   const int second = allocate(&b, MB);
+   EXPECT(first >= 0 && second >= 0);
+
+   struct virgl_renderer_context_memory contexts[] = {
+      { .pid = 200 }, { .pid = 300, .shared = 5 }, { .pid = 100 },
+   };
+   EXPECT(proxy_renderer_count_memory(contexts, 3) == 3 * MB);
+   EXPECT(contexts[0].shared == MB && contexts[1].shared == 0 && contexts[2].shared == 2 * MB);
+
+   peer_stop(&a);
+   EXPECT(proxy_renderer_count_memory(contexts, 3) == 3 * MB);
+   EXPECT(contexts[0].shared == MB && contexts[2].shared == 0);
+   EXPECT(allocate(&b, LIMIT - 2 * MB) == -1);
+   close(first);
+   const int third = allocate(&b, LIMIT - 2 * MB);
+   EXPECT(third >= 0);
+   close(second);
+   close(third);
+   EXPECT(held() == 0);
+   peer_stop(&b);
+   return 1;
+}
+
+/* Contexts that each stay in their share stay under the limit together. */
+static int
+test_free_memory_is_shared(void)
+{
+   struct peer a, b, idle;
+   EXPECT(peer_start(&a) && peer_start(&b) && peer_start(&idle));
+   EXPECT(share(&a) == LIMIT);
+   EXPECT(share(&b) == LIMIT / 2 && share(&a) == LIMIT / 2);
+
+   struct virgl_renderer_context_memory context = { .pid = 100, .own = 2 * MB };
+   EXPECT(proxy_renderer_count_memory(&context, 1) == 0);
+   const uint64_t each = (LIMIT - 2 * MB) / 2;
+   EXPECT(share(&a) == each && share(&b) == each);
+   const int first = allocate(&a, each);
+   const int second = allocate(&b, each);
+   EXPECT(first >= 0 && second >= 0);
+   EXPECT(share(&a) == 0 && allocate(&a, 1) == -1);
+   peer_stop(&b);
+   close(second);
+   EXPECT(proxy_renderer_count_memory(&context, 1) == each);
+   EXPECT(share(&a) == each);
+
+   close(first);
+   EXPECT(held() == 0);
+   peer_stop(&a);
+   peer_stop(&idle);
+   return 1;
+}
+
+/* Half of the descriptors this process sets aside, however small the objects. */
+static int
+test_one_context_leaves_objects_to_others(void)
+{
+   struct peer a, b;
+   EXPECT(peer_start(&a) && peer_start(&b));
+   int fds[256];
+   int count = 0;
+   while (count < 256 && (fds[count] = allocate(&a, 1)) >= 0)
+      count++;
+   EXPECT(count == 128);
+   const int other = allocate(&b, 1);
+   EXPECT(other >= 0);
+   close(other);
+   close(fds[0]);
+   fds[0] = allocate(&a, 1);
+   EXPECT(fds[0] >= 0);
+   for (int i = 0; i < count; i++)
+      close(fds[i]);
+   peer_stop(&a);
+   peer_stop(&b);
+   EXPECT(held() == 0);
    return 1;
 }
 
@@ -379,23 +550,20 @@ test_memory_sizes_are_bounded(void)
                                 1ull << 63, UINT64_MAX - 1, UINT64_MAX };
    for (unsigned i = 0; i < ARRAY_SIZE(refused); i++)
       EXPECT(allocate(&a, refused[i]) == -1);
-   EXPECT(proxy_memory_get_held() == 0);
+   EXPECT(held() == 0);
 
    const int first = allocate(&a, LIMIT - MB);
    const int second = allocate(&b, MB);
    EXPECT(first >= 0 && second >= 0);
    EXPECT(allocate(&a, 1) == -1 && allocate(&b, 1) == -1);
-   EXPECT(ask(&b, RENDER_MEMORY_OP_RELEASE, MB) && settle(&b));
+   close(second);
    const int third = allocate(&a, MB);
    EXPECT(third >= 0);
-
-   /* a context takes with it what it never gave back */
-   peer_stop(&a);
-   EXPECT(proxy_memory_get_held() == 0);
    close(first);
-   close(second);
    close(third);
+   peer_stop(&a);
    peer_stop(&b);
+   EXPECT(held() == 0);
    return 1;
 }
 
@@ -407,16 +575,20 @@ test_counted_memory_leaves_less(void)
    const int first = allocate(&peer, MB);
    EXPECT(first >= 0);
 
-   EXPECT(proxy_renderer_count_memory(LIMIT - 2 * MB) == MB);
+   struct virgl_renderer_context_memory contexts[] = {
+      { .pid = 100, .own = LIMIT - 3 * MB }, { .pid = 200, .own = MB },
+   };
+   EXPECT(proxy_renderer_count_memory(contexts, 2) == MB);
    const int second = allocate(&peer, MB);
    EXPECT(second >= 0);
    EXPECT(allocate(&peer, 1) == -1);
 
    /* past the limit it keeps what it holds */
-   EXPECT(proxy_renderer_count_memory(UINT64_MAX) == 2 * MB);
+   contexts[0].own = UINT64_MAX;
+   EXPECT(proxy_renderer_count_memory(contexts, 2) == 2 * MB);
    EXPECT(allocate(&peer, 1) == -1);
 
-   EXPECT(proxy_renderer_count_memory(0) == 2 * MB);
+   EXPECT(held() == 2 * MB);
    const int third = allocate(&peer, MB);
    EXPECT(third >= 0);
 
@@ -430,7 +602,7 @@ test_counted_memory_leaves_less(void)
 static int
 test_bad_memory_requests_end_the_channel(void)
 {
-   for (int i = 0; i < 4; i++) {
+   for (int i = 0; i < 2; i++) {
       const int before = open_fd_count();
       struct peer peer;
       EXPECT(peer_start(&peer));
@@ -439,16 +611,10 @@ test_bad_memory_requests_end_the_channel(void)
       close(fd);
 
       switch (i) {
-      case 0: /* more than it holds */
-         EXPECT(ask(&peer, RENDER_MEMORY_OP_RELEASE, 2 * MB));
-         break;
-      case 1:
-         EXPECT(ask(&peer, RENDER_MEMORY_OP_RELEASE, UINT64_MAX));
-         break;
-      case 2:
+      case 0:
          EXPECT(ask(&peer, 7, MB));
          break;
-      case 3: {
+      case 1: {
          const struct render_memory_request req = { .size = MB };
          int fds[100];
          for (int j = 0; j < 100; j++)
@@ -459,7 +625,7 @@ test_bad_memory_requests_end_the_channel(void)
       }
       EXPECT(answer(&peer) == -2);
       peer_stop(&peer);
-      EXPECT(proxy_memory_get_held() == 0);
+      EXPECT(held() == 0);
       EXPECT(open_fd_count() == before);
    }
    return 1;
@@ -491,7 +657,7 @@ test_unread_memory_holds_up_no_one(void)
    peer_stop(&deaf);
    EXPECT(now_ms() - start < 2000);
    peer_stop(&other);
-   EXPECT(proxy_memory_get_held() == 0);
+   EXPECT(held() == 0);
    EXPECT(open_fd_count() == before);
    return 1;
 }
@@ -518,7 +684,7 @@ test_memory_channels_end_at_once(void)
    for (int i = 0; i < 10000; i++) {
       struct proxy_memory memory;
       int context_fd;
-      EXPECT(proxy_memory_init(&memory, &context_fd));
+      EXPECT(proxy_memory_init(&memory, 0, &context_fd));
       /* up to the moment its thread begins to wait */
       for (volatile int left = i % 64 * 1000; left; left--)
          ;
@@ -929,6 +1095,10 @@ main(void)
    proxy_renderer_set_memory_limit(LIMIT);
 
    RUN_TEST(test_memory_is_shared);
+   RUN_TEST(test_memory_counts_while_anyone_has_it);
+   RUN_TEST(test_memory_is_told_per_process);
+   RUN_TEST(test_free_memory_is_shared);
+   RUN_TEST(test_one_context_leaves_objects_to_others);
    RUN_TEST(test_sockets_in_flight_arrive_whole);
    RUN_TEST(test_fences_of_a_gone_context_fail);
    RUN_TEST(test_memory_sizes_are_bounded);

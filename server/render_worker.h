@@ -47,4 +47,8 @@ render_worker_destroy(struct render_worker_jail *jail, struct render_worker *wor
 bool
 render_worker_is_record(const struct render_worker *worker);
 
+/* 0 for a worker that is a thread */
+pid_t
+render_worker_get_pid(const struct render_worker *worker);
+
 #endif /* RENDER_WORKER_H */

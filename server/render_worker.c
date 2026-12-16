@@ -597,3 +597,13 @@ render_worker_is_record(const struct render_worker *worker)
    return worker->pid > 0;
 #endif
 }
+
+pid_t
+render_worker_get_pid(UNUSED const struct render_worker *worker)
+{
+#ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
+   return 0;
+#else
+   return worker->pid;
+#endif
+}

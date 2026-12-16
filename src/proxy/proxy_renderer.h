@@ -33,7 +33,7 @@ void
 proxy_renderer_set_memory_limit(uint64_t limit);
 
 uint64_t
-proxy_renderer_count_memory(uint64_t bytes);
+proxy_renderer_count_memory(struct virgl_renderer_context_memory *contexts, uint32_t count);
 
 size_t
 proxy_get_capset(uint32_t set, void *caps);
@@ -69,7 +69,7 @@ proxy_renderer_set_memory_limit(UNUSED uint64_t limit)
 }
 
 static inline uint64_t
-proxy_renderer_count_memory(UNUSED uint64_t bytes)
+proxy_renderer_count_memory(UNUSED struct virgl_renderer_context_memory *contexts, UNUSED uint32_t count)
 {
    return 0;
 }

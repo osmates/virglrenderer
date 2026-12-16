@@ -861,7 +861,7 @@ proxy_context_init_shmem(struct proxy_context *ctx)
 }
 
 static bool
-proxy_context_init(struct proxy_context *ctx, uint32_t ctx_flags)
+proxy_context_init(struct proxy_context *ctx, uint32_t ctx_flags, pid_t pid)
 {
    if (!proxy_context_init_shmem(ctx) || !proxy_context_init_timelines(ctx) ||
        !proxy_context_init_fencing(ctx) || !proxy_context_resource_table_init(ctx)) {
@@ -877,7 +877,7 @@ proxy_context_init(struct proxy_context *ctx, uint32_t ctx_flags)
    int req_fds[3] = { ctx->shmem.fd };
    int req_fd_count = 1;
    if (RENDER_CONTEXT_MEMORY_SOCKET) {
-      if (!proxy_memory_init(&ctx->memory, &req_fds[req_fd_count]))
+      if (!proxy_memory_init(&ctx->memory, pid, &req_fds[req_fd_count]))
          return false;
       req.memory_limit = proxy_memory_get_limit();
       req_fd_count++;
@@ -907,8 +907,9 @@ proxy_context_create(uint32_t ctx_id,
    const uint32_t capset_id = ctx_flags & VIRGL_RENDERER_CONTEXT_FLAG_CAPSET_ID_MASK;
 
    int ctx_fd;
+   pid_t pid;
    if (!proxy_client_create_context(client, ctx_id, capset_id, debug_len, debug_name,
-                                    &ctx_fd)) {
+                                    &ctx_fd, &pid)) {
       proxy_log("failed to create a context");
       return NULL;
    }
@@ -935,7 +936,7 @@ proxy_context_create(uint32_t ctx_id,
    ctx->sync_thread.stop_eventfd.read_fd = -1;
    ctx->sync_thread.stop_eventfd.write_fd = -1;
 
-   if (!proxy_context_init(ctx, ctx_flags)) {
+   if (!proxy_context_init(ctx, ctx_flags, pid)) {
       proxy_context_destroy(&ctx->base);
       return NULL;
    }

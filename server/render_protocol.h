@@ -95,6 +95,8 @@ struct render_client_op_create_context_request {
 
 struct render_client_op_create_context_reply {
    bool ok;
+   /* the worker's process, 0 if it is a thread */
+   int32_t pid;
    /* followed by 1 socket fd if ok */
 };
 
@@ -266,13 +268,16 @@ union render_context_op_request {
 };
 
 /* Requests a context sends over its memory socket, a SOCK_STREAM socket of
- * fixed-size records.  Any of the context's threads may send one; ALLOCATE
- * alone has a reply.
+ * fixed-size records.  Any of the context's threads may send one; RELEASE
+ * alone has no reply.
  */
 enum render_memory_op {
    RENDER_MEMORY_OP_ALLOCATE = 0,
-   /* the context dropped its mappings and descriptors of that many bytes */
+   /* the context dropped its mappings and descriptors of some shared memory,
+    * which the proxy finds out by itself */
    RENDER_MEMORY_OP_RELEASE,
+   /* the context's share of the memory that is free */
+   RENDER_MEMORY_OP_SHARE,
 };
 
 struct render_memory_request {
@@ -283,7 +288,10 @@ struct render_memory_request {
 
 struct render_memory_reply {
    uint32_t ok;
-   /* followed by 1 shmem fd if ok */
+   uint32_t pad;
+   /* the answer to SHARE */
+   uint64_t share;
+   /* followed by 1 shmem fd for ALLOCATE if ok */
 };
 
 #ifdef __APPLE__

@@ -123,7 +123,8 @@ render_client_worker_thread(void *thread_data)
 static bool
 render_client_create_context(struct render_client *client,
                              const struct render_client_op_create_context_request *req,
-                             int *out_remote_fd)
+                             int *out_remote_fd,
+                             pid_t *out_pid)
 {
    struct render_server *srv = client->server;
 
@@ -186,6 +187,7 @@ render_client_create_context(struct render_client *client,
    if (ctx_fd >= 0)
       close(ctx_fd);
    *out_remote_fd = remote_fd;
+   *out_pid = render_worker_get_pid(rec->worker);
 
    return true;
 }
@@ -209,7 +211,8 @@ render_client_dispatch_create_context(struct render_client *client,
    struct render_server *srv = client->server;
 
    int remote_fd;
-   bool ok = render_client_create_context(client, &req->create_context, &remote_fd);
+   pid_t pid = 0;
+   bool ok = render_client_create_context(client, &req->create_context, &remote_fd, &pid);
 
    if (srv->state == RENDER_SERVER_STATE_SUBPROCESS) {
       assert(remote_fd < 0);
@@ -218,6 +221,7 @@ render_client_dispatch_create_context(struct render_client *client,
 
    const struct render_client_op_create_context_reply reply = {
       .ok = ok,
+      .pid = pid,
    };
    if (!ok) {
       render_socket_send_reply(&client->socket, &reply, sizeof(reply));

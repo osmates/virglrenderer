@@ -41,16 +41,15 @@ channel_send(enum render_memory_op op, uint64_t size)
    return true;
 }
 
-static int
-channel_receive(void)
+static bool
+channel_receive(struct render_memory_reply *reply, int *out_fd)
 {
-   struct render_memory_reply reply;
    union {
       struct cmsghdr header;
       char bytes[CMSG_SPACE(sizeof(int))];
    } control;
    struct msghdr msg = {
-      .msg_iov = &(struct iovec){ .iov_base = &reply, .iov_len = sizeof(reply) },
+      .msg_iov = &(struct iovec){ .iov_base = reply, .iov_len = sizeof(*reply) },
       .msg_iovlen = 1,
       .msg_control = &control,
       .msg_controllen = sizeof(control),
@@ -60,31 +59,45 @@ channel_receive(void)
    do {
       s = recvmsg(channel_fd, &msg, MSG_WAITALL);
    } while (s < 0 && errno == EINTR);
-   if (s != sizeof(reply) || !reply.ok)
-      return -1;
+   if (s != sizeof(*reply) || !reply->ok)
+      return false;
 
+   *out_fd = -1;
    const struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-   if (!cmsg || cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
-       cmsg->cmsg_len != CMSG_LEN(sizeof(int)))
-      return -1;
-
-   int fd;
-   memcpy(&fd, CMSG_DATA(cmsg), sizeof(fd));
-   fcntl(fd, F_SETFD, FD_CLOEXEC);
-   return fd;
+   if (cmsg && cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
+       cmsg->cmsg_len == CMSG_LEN(sizeof(int))) {
+      memcpy(out_fd, CMSG_DATA(cmsg), sizeof(*out_fd));
+      fcntl(*out_fd, F_SETFD, FD_CLOEXEC);
+   }
+   return true;
 }
 
 int
 virgl_shm_create(uint64_t size, const char *name)
 {
+   struct render_memory_reply reply;
    int fd = -1;
    mtx_lock(&channel_mutex);
    if (channel_fd < 0)
       fd = os_create_anonymous_file(size, name);
-   else if (channel_send(RENDER_MEMORY_OP_ALLOCATE, size))
-      fd = channel_receive();
+   else if (!channel_send(RENDER_MEMORY_OP_ALLOCATE, size) || !channel_receive(&reply, &fd))
+      fd = -1;
    mtx_unlock(&channel_mutex);
    return fd;
+}
+
+bool
+virgl_shm_get_share(uint64_t *out_share)
+{
+   struct render_memory_reply reply;
+   int fd = -1;
+   mtx_lock(&channel_mutex);
+   const bool ok = channel_fd >= 0 && channel_send(RENDER_MEMORY_OP_SHARE, 0) &&
+                   channel_receive(&reply, &fd);
+   mtx_unlock(&channel_mutex);
+   if (ok)
+      *out_share = reply.share;
+   return ok;
 }
 
 void
@@ -125,6 +138,12 @@ virgl_shm_create(uint64_t size, const char *name)
 void
 virgl_shm_release(UNUSED uint64_t size)
 {
+}
+
+bool
+virgl_shm_get_share(UNUSED uint64_t *out_share)
+{
+   return false;
 }
 
 #endif /* RENDER_CONTEXT_MEMORY_SOCKET */

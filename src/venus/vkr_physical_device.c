@@ -1000,8 +1000,14 @@ vkr_dispatch_vkGetPhysicalDeviceMemoryProperties2(
          vkr_find_struct(args->pMemoryProperties->pNext,
                          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT);
       if (budget && vkr_memory_limit) {
-         for (uint32_t i = 0; i < VK_MAX_MEMORY_HEAPS; i++)
-            budget->heapBudget[i] = MIN2(budget->heapBudget[i], vkr_memory_limit);
+         uint64_t share;
+         const bool shared = virgl_shm_get_share(&share);
+         for (uint32_t i = 0; i < VK_MAX_MEMORY_HEAPS; i++) {
+            uint64_t most = vkr_memory_limit;
+            if (shared && share < most)
+               most = MIN2(most, budget->heapUsage[i] + share);
+            budget->heapBudget[i] = MIN2(budget->heapBudget[i], most);
+         }
       }
    }
 

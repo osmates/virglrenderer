@@ -232,10 +232,20 @@ struct virgl_renderer_limits {
 /* For the commands submitted after it, until virgl_renderer_cleanup. */
 VIRGL_EXPORT int virgl_renderer_set_limits(const struct virgl_renderer_limits *limits);
 
-/* Counts bytes as what the render server's contexts hold besides shared memory,
- * in place of the last count, and returns the shared memory they hold. From any
- * thread. */
-VIRGL_EXPORT uint64_t virgl_renderer_count_context_memory(uint64_t bytes);
+/* What the process of one of the render server's contexts holds. */
+struct virgl_renderer_context_memory {
+   /* given: the process and its memory besides shared memory */
+   int32_t pid;
+   uint64_t own;
+   /* filled in: the shared memory made for it that anyone still has */
+   uint64_t shared;
+};
+
+/* Counts what the contexts' processes hold, in place of the last count, and
+ * returns all their shared memory on macOS, with what others still have of
+ * contexts that ended. From any thread. */
+VIRGL_EXPORT uint64_t virgl_renderer_count_context_memory(struct virgl_renderer_context_memory *contexts,
+                                                          uint32_t count);
 
 VIRGL_EXPORT void virgl_renderer_poll(void); /* force fences */
 

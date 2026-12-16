@@ -6,6 +6,7 @@
 #ifndef VIRGL_SHM_H
 #define VIRGL_SHM_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 /* Shared memory of a context.  A context process in a sandbox that refuses
@@ -19,6 +20,11 @@ virgl_shm_create(uint64_t size, const char *name);
 /* Once the memory's mappings are gone.  size is the one it was made with. */
 void
 virgl_shm_release(uint64_t size);
+
+/* This context's share of what is free under the limit all contexts share.  False
+ * without a proxy to ask. */
+bool
+virgl_shm_get_share(uint64_t *out_share);
 
 /* Takes ownership of the fd. */
 void

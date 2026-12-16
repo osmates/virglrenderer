@@ -28,7 +28,8 @@ proxy_client_create_context(struct proxy_client *client,
                             uint32_t capset_id,
                             size_t ctx_name_len,
                             const char *ctx_name,
-                            int *out_ctx_fd)
+                            int *out_ctx_fd,
+                            pid_t *out_pid)
 {
    struct render_client_op_create_context_request req = {
       .header.op = RENDER_CLIENT_OP_CREATE_CONTEXT,
@@ -63,6 +64,7 @@ proxy_client_create_context(struct proxy_client *client,
    }
 
    *out_ctx_fd = ctx_fd;
+   *out_pid = reply.pid;
    return true;
 }
 
