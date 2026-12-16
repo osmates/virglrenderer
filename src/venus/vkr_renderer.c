@@ -10,6 +10,7 @@
 #include "venus_hw.h"
 
 #include "vkr_context.h"
+#include "vkr_pipeline.h"
 
 struct vkr_renderer_state {
    const struct vkr_renderer_callbacks *cbs;
@@ -76,6 +77,7 @@ vkr_renderer_init(uint32_t flags, const struct vkr_renderer_callbacks *cbs)
    vkr_state.cbs = cbs;
    list_inithead(&vkr_state.contexts);
    vkr_shm_images = flags & VKR_RENDERER_SHM_IMAGES;
+   vkr_pipeline_cache_init_key();
 
    return true;
 }

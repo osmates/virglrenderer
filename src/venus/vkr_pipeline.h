@@ -60,4 +60,11 @@ vkr_context_init_pipeline_cache_dispatch(struct vkr_context *ctx);
 void
 vkr_context_init_pipeline_dispatch(struct vkr_context *ctx);
 
+/* From VKR_PIPELINE_CACHE_KEY, 64 hex digits; without it caches start empty. */
+void
+vkr_pipeline_cache_init_key(void);
+
+size_t
+vkr_pipeline_cache_check(const void *data, size_t size);
+
 #endif /* VKR_PIPELINE_H */

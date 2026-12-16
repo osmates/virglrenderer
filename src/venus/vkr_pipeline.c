@@ -5,9 +5,88 @@
 
 #include "vkr_pipeline.h"
 
+#ifdef __APPLE__
+#include <CommonCrypto/CommonHMAC.h>
+#endif
+
 #include "vkr_physical_device.h"
 #include "vkr_pipeline_gen.h"
 #include "vkr_render_pass.h"
+
+/* A pipeline cache a program saved comes back to the driver only with the
+ * signature it left with, made with a key of the machine's, as drivers trust it
+ * as their own serialized shaders. */
+#define VKR_PIPELINE_CACHE_SIGNATURE_SIZE 32
+
+static struct {
+   bool keyed;
+   uint8_t key[32];
+} vkr_pipeline_cache_key;
+
+static int
+vkr_hex_digit(char c)
+{
+   if (c >= '0' && c <= '9')
+      return c - '0';
+   if (c >= 'a' && c <= 'f')
+      return c - 'a' + 10;
+   if (c >= 'A' && c <= 'F')
+      return c - 'A' + 10;
+   return -1;
+}
+
+void
+vkr_pipeline_cache_init_key(void)
+{
+   const char *hex = getenv("VKR_PIPELINE_CACHE_KEY");
+   if (!hex)
+      return;
+
+   bool keyed = strlen(hex) == 2 * sizeof(vkr_pipeline_cache_key.key);
+   for (size_t i = 0; keyed && i < sizeof(vkr_pipeline_cache_key.key); i++) {
+      const int high = vkr_hex_digit(hex[2 * i]);
+      const int low = vkr_hex_digit(hex[2 * i + 1]);
+      keyed = high >= 0 && low >= 0;
+      vkr_pipeline_cache_key.key[i] = (uint8_t)(high << 4 | low);
+   }
+#ifndef __APPLE__
+   keyed = false;
+#endif
+   vkr_pipeline_cache_key.keyed = keyed;
+   unsetenv("VKR_PIPELINE_CACHE_KEY");
+}
+
+static void
+vkr_pipeline_cache_sign(const void *data,
+                        size_t size,
+                        uint8_t signature[static VKR_PIPELINE_CACHE_SIGNATURE_SIZE])
+{
+#ifdef __APPLE__
+   CCHmac(kCCHmacAlgSHA256, vkr_pipeline_cache_key.key, sizeof(vkr_pipeline_cache_key.key),
+          data, size, signature);
+#else
+   (void)data;
+   (void)size;
+   memset(signature, 0, VKR_PIPELINE_CACHE_SIGNATURE_SIZE);
+#endif
+}
+
+/* The size of the driver's data in a signed cache, 0 if it isn't. */
+size_t
+vkr_pipeline_cache_check(const void *data, size_t size)
+{
+   if (!vkr_pipeline_cache_key.keyed || !data || size <= VKR_PIPELINE_CACHE_SIGNATURE_SIZE)
+      return 0;
+
+   const size_t driver_size = size - VKR_PIPELINE_CACHE_SIGNATURE_SIZE;
+   uint8_t signature[VKR_PIPELINE_CACHE_SIGNATURE_SIZE];
+   vkr_pipeline_cache_sign(data, driver_size, signature);
+   const uint8_t *given = (const uint8_t *)data + driver_size;
+   uint8_t difference = 0;
+   for (size_t i = 0; i < sizeof(signature); i++)
+      difference |= signature[i] ^ given[i];
+   return difference ? 0 : driver_size;
+}
 
 static bool
 vkr_push_constant_ranges_fit(const VkPipelineLayoutCreateInfo *info)
@@ -310,9 +389,9 @@ vkr_dispatch_vkCreatePipelineCache(struct vn_dispatch_context *dispatch,
 {
    VkPipelineCacheCreateInfo *info = (VkPipelineCacheCreateInfo *)args->pCreateInfo;
 
-   /* Drivers trust it as their own serialized shaders, and may ignore it. */
-   info->initialDataSize = 0;
-   info->pInitialData = NULL;
+   info->initialDataSize = vkr_pipeline_cache_check(info->pInitialData, info->initialDataSize);
+   if (!info->initialDataSize)
+      info->pInitialData = NULL;
 
    vkr_pipeline_cache_create_and_add(dispatch->data, args);
 }
@@ -333,8 +412,33 @@ vkr_dispatch_vkGetPipelineCacheData(UNUSED struct vn_dispatch_context *dispatch,
    struct vn_device_proc_table *vk = &dev->proc_table;
 
    vn_replace_vkGetPipelineCacheData_args_handle(args);
-   args->ret = vk->GetPipelineCacheData(args->device, args->pipelineCache,
-                                        args->pDataSize, args->pData);
+   if (!vkr_pipeline_cache_key.keyed) {
+      args->ret = vk->GetPipelineCacheData(args->device, args->pipelineCache,
+                                           args->pDataSize, args->pData);
+      return;
+   }
+
+   if (!args->pData) {
+      args->ret = vk->GetPipelineCacheData(args->device, args->pipelineCache,
+                                           args->pDataSize, NULL);
+      if (args->ret == VK_SUCCESS)
+         *args->pDataSize += VKR_PIPELINE_CACHE_SIGNATURE_SIZE;
+      return;
+   }
+
+   /* what the driver writes is a valid cache also when it has no room for all */
+   size_t size = *args->pDataSize > VKR_PIPELINE_CACHE_SIGNATURE_SIZE
+                    ? *args->pDataSize - VKR_PIPELINE_CACHE_SIGNATURE_SIZE
+                    : 0;
+   args->ret = size ? vk->GetPipelineCacheData(args->device, args->pipelineCache, &size,
+                                               args->pData)
+                    : VK_INCOMPLETE;
+   if ((args->ret != VK_SUCCESS && args->ret != VK_INCOMPLETE) || !size) {
+      *args->pDataSize = 0;
+      return;
+   }
+   vkr_pipeline_cache_sign(args->pData, size, (uint8_t *)args->pData + size);
+   *args->pDataSize = size + VKR_PIPELINE_CACHE_SIGNATURE_SIZE;
 }
 
 static void
