@@ -7518,6 +7518,10 @@ static void vrend_free_sync_thread(void)
 static void free_fence_locked(struct vrend_fence *fence)
 {
    list_del(&fence->fences);
+   if (!fence->glsyncobj) {
+      free(fence);
+      return;
+   }
 #ifdef HAVE_EPOXY_EGL_H
    if (vrend_state.fence_type != VREND_FENCE_GL) {
       virgl_egl_fence_destroy(egl, fence->eglsyncobj);
@@ -7552,7 +7556,7 @@ static void vrend_free_fences_for_context(struct vrend_context *ctx)
          if (fence->ctx == ctx)
             free_fence_locked(fence);
       }
-      if (vrend_state.fence_waiting) {
+      if (vrend_state.fence_waiting && vrend_state.fence_waiting->ctx == ctx) {
          /* mark the fence invalid as the sync thread is still waiting on it */
          vrend_state.fence_waiting->ctx = NULL;
       }
@@ -7571,6 +7575,10 @@ static bool do_wait(struct vrend_fence *fence, bool can_block)
 {
    const uint64_t timeout = can_block ? 1000000000 : 0;
    bool done;
+
+   /* vrend_renderer_create_fence finished its work */
+   if (!fence->glsyncobj)
+      return true;
 
    do {
 #ifdef HAVE_EPOXY_EGL_H
@@ -7611,8 +7619,6 @@ void vrend_renderer_poll(void) {
 
 static void wait_sync(struct vrend_fence *fence)
 {
-   struct vrend_context *ctx = fence->ctx;
-
    bool signal_poll = atomic_load(&vrend_state.has_waiting_queries);
    if (!do_wait(fence, /* can_block */ true)) {
       /* stopping: back on the wait list, which the reset or fini frees */
@@ -7623,17 +7629,12 @@ static void wait_sync(struct vrend_fence *fence)
       return;
    }
 
-   mtx_lock(&vrend_state.fence_mutex);
-   if (vrend_state.use_async_fence_cb) {
-      /* to be able to call free_fence_locked without locking */
-      list_inithead(&fence->fences);
-   } else {
-      list_addtail(&fence->fences, &vrend_state.fence_list);
-   }
-   vrend_state.fence_waiting = NULL;
-   mtx_unlock(&vrend_state.fence_mutex);
-
    if (!vrend_state.use_async_fence_cb) {
+      mtx_lock(&vrend_state.fence_mutex);
+      list_addtail(&fence->fences, &vrend_state.fence_list);
+      vrend_state.fence_waiting = NULL;
+      mtx_unlock(&vrend_state.fence_mutex);
+
       if (write_eventfd(vrend_state.eventfd.write_fd, 1))
          perror("failed to write to eventfd\n");
       return;
@@ -7664,13 +7665,19 @@ static void wait_sync(struct vrend_fence *fence)
    }
 
    /* vrend_free_fences_for_context might have marked the fence invalid
-    * by setting fence->ctx to NULL
+    * by setting fence->ctx to NULL.  The lock keeps the context until it
+    * was told.
     */
+   mtx_lock(&vrend_state.fence_mutex);
+   struct vrend_context *ctx = fence->ctx;
    if (ctx) {
       ctx->fence_retire(fence->fence_id, ctx->fence_retire_data);
    }
 
+   vrend_state.fence_waiting = NULL;
+   list_inithead(&fence->fences);
    free_fence_locked(fence);
+   mtx_unlock(&vrend_state.fence_mutex);
 
    if (signal_poll)
       mtx_unlock(&vrend_state.poll_mutex);
@@ -7692,9 +7699,12 @@ static int thread_sync(UNUSED void *arg)
          break;
       }
 
-      list_for_each_entry_safe(struct vrend_fence, fence, &vrend_state.fence_wait_list, fences) {
-         if (atomic_load(&vrend_state.stop_sync_thread))
-            break;
+      /* the list changes while the lock is dropped, so take its first entry each time */
+      while (!list_is_empty(&vrend_state.fence_wait_list) &&
+             !atomic_load(&vrend_state.stop_sync_thread)) {
+         struct vrend_fence *fence =
+            list_first_entry(&vrend_state.fence_wait_list, struct vrend_fence, fences);
+
          list_del(&fence->fences);
          vrend_state.fence_waiting = fence;
          mtx_unlock(&vrend_state.fence_mutex);
@@ -11986,11 +11996,14 @@ int vrend_renderer_create_fence(struct vrend_context *ctx,
    }
    glFlush();
 
-   if (fence->glsyncobj == NULL)
-      goto fail;
+   if (fence->glsyncobj == NULL) {
+      /* the guest waits for it either way */
+      virgl_error("Failed to create fence sync object\n");
+      glFinish();
+   }
 
 #ifdef HAVE_EPOXY_EGL_H
-   if (vrend_state.fence_type == VREND_FENCE_EGL_NATIVE) {
+   if (fence->eglsyncobj && vrend_state.fence_type == VREND_FENCE_EGL_NATIVE) {
       int fence_fd = -1;
       if (virgl_egl_export_fence(egl, fence->eglsyncobj, &fence_fd) &&
           virgl_fence_set_fd(fence_id, fence_fd))
@@ -12010,11 +12023,6 @@ int vrend_renderer_create_fence(struct vrend_context *ctx,
    }
 
    return 0;
-
- fail:
-   virgl_error("Failed to create fence sync object\n");
-   free(fence);
-   return ENOMEM;
 }
 
 static bool need_fence_retire_signal_locked(struct vrend_fence *fence,

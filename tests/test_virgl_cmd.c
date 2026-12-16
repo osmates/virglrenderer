@@ -188,6 +188,50 @@ START_TEST(virgl_test_clear_after_another_context)
 }
 END_TEST
 
+/* a context destroyed while the sync thread waits on another's fence leaves that fence alone */
+START_TEST(virgl_test_fence_beside_another_context)
+{
+    struct virgl_context ctx;
+    struct virgl_resource res;
+    struct virgl_surface surf;
+    struct pipe_framebuffer_state fb_state;
+    const union pipe_color_union red = { .f = { 1.0, 0.0, 0.0, 1.0 } };
+
+    ck_assert_int_eq(testvirgl_init_ctx_cmdbuf(&ctx, context_flags | VIRGL_RENDERER_THREAD_SYNC), 0);
+    ck_assert_int_eq(testvirgl_create_backed_simple_2d_res(&res, 1, 50, 50), 0);
+    virgl_renderer_ctx_attach_resource(ctx.ctx_id, res.handle);
+
+    memset(&surf, 0, sizeof(surf));
+    surf.base.format = PIPE_FORMAT_B8G8R8X8_UNORM;
+    surf.handle = 1;
+    surf.base.texture = &res.base;
+    virgl_encoder_create_surface(&ctx, surf.handle, &res, &surf.base);
+    fb_state.nr_cbufs = 1;
+    fb_state.zsbuf = NULL;
+    fb_state.cbufs[0] = &surf.base;
+    virgl_encoder_set_framebuffer_state(&ctx, &fb_state);
+
+    testvirgl_reset_fence();
+    for (uint32_t fence = 1; fence <= 100; fence++) {
+        ck_assert_int_eq(virgl_renderer_context_create(ctx.ctx_id + 1, strlen("other"), "other"), 0);
+        virgl_encode_clear(&ctx, PIPE_CLEAR_COLOR0, &red, 0.0, 0);
+        testvirgl_ctx_send_cmdbuf(&ctx);
+        ck_assert_int_eq(virgl_renderer_create_fence(fence, 0), 0);
+        virgl_renderer_context_destroy(ctx.ctx_id + 1);
+
+        for (int i = 0; i < 1000 && testvirgl_get_last_fence() < fence; i++) {
+            usleep(1000);
+            virgl_renderer_poll();
+        }
+        ck_assert_int_eq(testvirgl_get_last_fence(), fence);
+    }
+
+    virgl_renderer_ctx_detach_resource(ctx.ctx_id, res.handle);
+    testvirgl_destroy_backed_res(&res);
+    testvirgl_fini_ctx_cmdbuf(&ctx);
+}
+END_TEST
+
 START_TEST(virgl_test_blit_simple)
 {
     struct virgl_context ctx;
@@ -2499,6 +2543,7 @@ static Suite *virgl_init_suite(void)
   tc_core = tcase_create("clear");
   tcase_add_test(tc_core, virgl_test_clear);
   tcase_add_test(tc_core, virgl_test_clear_after_another_context);
+  tcase_add_test(tc_core, virgl_test_fence_beside_another_context);
   tcase_add_test(tc_core, virgl_test_blit_simple);
   tcase_add_test(tc_core, virgl_test_blit_shader);
   tcase_add_test(tc_core, virgl_test_multisample_resolve);
