@@ -3247,6 +3247,14 @@ void vrend_fb_bind_texture(struct vrend_resource *res,
    vrend_fb_bind_texture_id(res, res->gl_id, idx, level, layer, 0);
 }
 
+/* Without glFramebufferTexture, which comes with geometry shaders, a surface of several layers is its first. */
+static GLint vrend_surface_layer(const struct vrend_surface *surf)
+{
+   if (surf->first_layer != surf->last_layer && has_feature(feat_geometry_shader))
+      return -1;
+   return surf->first_layer;
+}
+
 static void vrend_hw_set_zsurf_texture(struct vrend_context *ctx)
 {
    struct vrend_surface *surf = ctx->sub->zsurf;
@@ -3259,8 +3267,7 @@ static void vrend_hw_set_zsurf_texture(struct vrend_context *ctx)
          return;
 
       vrend_fb_bind_texture_id(surf->texture, surf->gl_id, 0, surf->level,
-                               surf->first_layer != surf->last_layer ? -1 :
-                               (GLint)surf->first_layer, surf->nr_samples);
+                               vrend_surface_layer(surf), surf->nr_samples);
    }
 }
 
@@ -3274,12 +3281,8 @@ static void vrend_hw_set_color_surface(struct vrend_sub_context *sub_ctx, GLuint
       glFramebufferTexture2D(GL_FRAMEBUFFER, attachment,
                              GL_TEXTURE_2D, 0, 0);
    } else {
-      uint32_t first_layer = sub_ctx->surf[index]->first_layer;
-      uint32_t last_layer = sub_ctx->surf[index]->last_layer;
-
       vrend_fb_bind_texture_id(surf->texture, surf->gl_id, index, surf->level,
-                               first_layer != last_layer ? -1 : (GLint)first_layer,
-                               surf->nr_samples);
+                               vrend_surface_layer(surf), surf->nr_samples);
    }
 }
 
@@ -3964,6 +3967,12 @@ void vrend_set_single_sampler_view(struct vrend_context *ctx,
          }
       } else {
          GLenum internalformat;
+
+         if (!has_feature(feat_arb_or_gles_ext_texture_buffer)) {
+            vrend_sampler_view_reference(&shader_view->views[index], NULL);
+            vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_HANDLE, handle);
+            return;
+         }
 
          if (!view->texture->tbo_tex_id)
             glGenTextures(1, &view->texture->tbo_tex_id);
@@ -5105,6 +5114,9 @@ int vrend_clear_texture(struct vrend_context* ctx,
 {
    GLenum format, type;
 
+   if (!has_feature(feat_clear_texture))
+      return EINVAL;
+
    enum virgl_formats fmt = res->base.format;
    format = tex_conv_table[fmt].glformat;
    type = tex_conv_table[fmt].gltype;
@@ -5168,8 +5180,7 @@ void vrend_clear_surface(struct vrend_context *ctx, uint32_t surf_handle,
    glBindFramebuffer(GL_FRAMEBUFFER, ctx->sub->blit_fb_ids[0]);
    vrend_fb_bind_texture_id(
        surf->texture, surf->gl_id, 0, surf->level,
-       surf->first_layer != surf->last_layer ? -1 : (GLint)surf->first_layer,
-       surf->nr_samples);
+       vrend_surface_layer(surf), surf->nr_samples);
 
    // When doing clear_render_target color->f contains clear color
    float colorf[4];
