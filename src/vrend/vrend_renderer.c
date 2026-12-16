@@ -7706,8 +7706,12 @@ static int thread_sync(UNUSED void *arg)
    while (!atomic_load(&vrend_state.stop_sync_thread)) {
       if (list_is_empty(&vrend_state.fence_wait_list) &&
           cnd_wait(&vrend_state.fence_cond, &vrend_state.fence_mutex) != 0) {
+         /* Every later fence needs this thread, so it looks again a little later. */
          virgl_warn("Error while waiting on condition\n");
-         break;
+         mtx_unlock(&vrend_state.fence_mutex);
+         thrd_sleep(&(struct timespec){ .tv_nsec = 1000000 }, NULL);
+         mtx_lock(&vrend_state.fence_mutex);
+         continue;
       }
 
       /* the list changes while the lock is dropped, so take its first entry each time */
