@@ -9145,6 +9145,22 @@ static void vrend_resource_shm_image_init(struct vrend_resource *gr, uint32_t fo
 #endif
 }
 
+/* Where Mesa's virgl driver lays out each level in a texture's guest memory. */
+static void vrend_set_level_offsets(struct vrend_resource *res)
+{
+   const struct pipe_resource *pr = &res->base;
+   uint64_t offset = 0;
+
+   for (uint32_t level = 0; level <= pr->last_level && level < VR_MAX_TEXTURE_2D_LEVELS; level++) {
+      uint32_t layers = pr->target == PIPE_TEXTURE_3D ? u_minify(pr->depth0, level) : MAX2(pr->array_size, 1);
+
+      res->mipmap_offsets[level] = offset;
+      offset += (uint64_t)util_format_get_nblocks(pr->format, u_minify(pr->width0, level),
+                                                  u_minify(pr->height0, level)) *
+                util_format_get_blocksize(pr->format) * layers;
+   }
+}
+
 static int vrend_resource_alloc_texture(struct vrend_resource *gr,
                                         enum virgl_formats format,
                                         void *image_oes)
@@ -9356,6 +9372,7 @@ vrend_resource_create(const struct vrend_renderer_resource_create_args *args)
       return NULL;
 
    vrend_renderer_resource_copy_args(args, gr);
+   vrend_set_level_offsets(gr);
    gr->storage_bits = VREND_STORAGE_GUEST_MEMORY;
 
    if (args->flags & VIRGL_RESOURCE_Y_0_TOP)
@@ -9528,12 +9545,13 @@ static void write_transfer_data(struct pipe_resource *res,
    int32_t bh = util_format_get_nblocksy(res->format, box->height);
    int d, h;
    uint32_t stride = dst_stride ? dst_stride : util_format_get_nblocksx(res->format, u_minify(res->width0, level)) * blsize;
+   uint32_t layer_stride = stride * util_format_get_nblocksy(res->format, u_minify(res->height0, level));
 
    if ((send_size == size || bh == 1) && !invert && box->depth == 1) {
       virgl_write_to_iovec(iov, num_iovs, offset, data, send_size);
    } else if (invert) {
       for (d = 0; d < box->depth; d++) {
-         uint32_t myoffset = offset + d * stride * u_minify(res->height0, level);
+         uint32_t myoffset = offset + d * layer_stride;
          for (h = bh - 1; h >= 0; h--) {
             void *ptr = data + (h * bwx) + d * (bh * bwx);
             virgl_write_to_iovec(iov, num_iovs, myoffset, ptr, bwx);
@@ -9542,7 +9560,7 @@ static void write_transfer_data(struct pipe_resource *res,
       }
    } else {
       for (d = 0; d < box->depth; d++) {
-         uint32_t myoffset = offset + d * stride * u_minify(res->height0, level);
+         uint32_t myoffset = offset + d * layer_stride;
          for (h = 0; h < bh; h++) {
             void *ptr = data + (h * bwx) + d * (bh * bwx);
             virgl_write_to_iovec(iov, num_iovs, myoffset, ptr, bwx);
@@ -10006,10 +10024,13 @@ static int vrend_renderer_transfer_write_iov(struct vrend_context *ctx,
           * is filled, we evaluate the offset for origin (0,0,0). Since it is also
           * possible that a resource is reused and resized update the offset every time.
           */
-         if (info->level < VR_MAX_TEXTURE_2D_LEVELS) {
-            int64_t level_height = u_minify(res->base.height0, info->level);
+         if (iov == res->iov && info->level < VR_MAX_TEXTURE_2D_LEVELS) {
+            int64_t level_rows = util_format_get_nblocksy(res->base.format,
+                                                          u_minify(res->base.height0, info->level));
+            int64_t row = util_format_get_nblocksy(res->base.format, y);
             res->mipmap_offsets[info->level] = info->offset -
-                                               ((info->box->z * level_height + y) * stride + x * elsize);
+                                               ((info->box->z * level_rows + row) * stride +
+                                                util_format_get_nblocksx(res->base.format, x) * elsize);
          }
 
          if (res->base.format == VIRGL_FORMAT_Z24X8_UNORM) {
@@ -10643,6 +10664,50 @@ int vrend_transfer_inline_write(struct vrend_context *ctx,
 
 }
 
+static uint64_t vrend_guest_offset(const struct vrend_resource *res, uint32_t level,
+                                   const struct pipe_box *box, uint32_t *stride, uint32_t *layer_stride)
+{
+   enum pipe_format format = res->base.format;
+   uint32_t blocksize = util_format_get_blocksize(format);
+
+   *stride = util_format_get_nblocksx(format, u_minify(res->base.width0, level)) * blocksize;
+   *layer_stride = util_format_get_2d_size(format, *stride, u_minify(res->base.height0, level));
+   return (level < VR_MAX_TEXTURE_2D_LEVELS ? res->mipmap_offsets[level] : 0) +
+          (uint64_t)box->z * *layer_stride +
+          (uint64_t)(box->y / util_format_get_blockheight(format)) * *stride +
+          (uint64_t)(box->x / util_format_get_blockwidth(format)) * blocksize;
+}
+
+/* A copy on OpenGL ES reads a texture that can't be rendered from its guest memory, which a transfer from another
+ * resource's memory doesn't reach. */
+static void vrend_resource_keep_for_copies(struct vrend_resource *dst_res, struct vrend_resource *src_res,
+                                           const struct vrend_transfer_info *info)
+{
+   enum pipe_format format = dst_res->base.format;
+   struct pipe_box box = *info->box;
+   uint32_t stride, layer_stride;
+
+   if (!vrend_state.use_gles || !dst_res->iov || has_bit(dst_res->storage_bits, VREND_STORAGE_GL_BUFFER) ||
+       vrend_format_can_render(format))
+      return;
+
+   uint64_t size = (uint64_t)util_format_get_nblocks(format, box.width, box.height) *
+                   util_format_get_blocksize(format) * box.depth;
+   if (!size || size > INT32_MAX || size > virgl_get_iovec_size(src_res->iov, src_res->num_iovs))
+      return;
+
+   char *data = calloc(1, size);
+   if (!data)
+      return;
+
+   uint64_t offset = vrend_guest_offset(dst_res, info->level, &box, &stride, &layer_stride);
+   read_transfer_data(src_res->iov, src_res->num_iovs, data, format, info->offset,
+                      info->stride ? info->stride : stride,
+                      info->layer_stride ? info->layer_stride : layer_stride, &box, false);
+   write_transfer_data(&dst_res->base, dst_res->iov, dst_res->num_iovs, data, stride, &box, info->level, offset, false);
+   free(data);
+}
+
 int vrend_renderer_copy_transfer3d(struct vrend_context *ctx,
                                    uint32_t dst_handle,
 
@@ -10696,8 +10761,11 @@ int vrend_renderer_copy_transfer3d(struct vrend_context *ctx,
    }
 #endif
 
-  return vrend_renderer_transfer_write_iov(ctx, dst_res, src_res->iov,
-                                           src_res->num_iovs, info);
+  int ret = vrend_renderer_transfer_write_iov(ctx, dst_res, src_res->iov,
+                                              src_res->num_iovs, info);
+  if (!ret)
+     vrend_resource_keep_for_copies(dst_res, src_res, info);
+  return ret;
 }
 
 int vrend_renderer_copy_transfer3d_from_host(struct vrend_context *ctx,
@@ -10947,6 +11015,96 @@ static void vrend_resource_buffer_copy(UNUSED struct vrend_context *ctx,
    glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
 }
 
+/* OpenGL ES reads no texture back that it can't render to, so such a copy takes the texture's guest memory. */
+static void vrend_resource_copy_from_guest(struct vrend_resource *src_res, uint32_t src_level,
+                                           const struct pipe_box *src_box,
+                                           struct vrend_resource *dst_res, uint32_t dst_level,
+                                           uint32_t dstx, uint32_t dsty, uint32_t dstz)
+{
+   enum pipe_format format = dst_res->base.format;
+   GLenum glformat = tex_conv_table[format].glformat;
+   GLenum gltype = tex_conv_table[format].gltype;
+   bool compressed = util_format_is_compressed(format);
+   int blocksize = util_format_get_blocksize(format);
+   struct pipe_box box = *src_box;
+   uint32_t stride, layer_stride;
+   uint64_t offset;
+
+   if (src_res->base.format != dst_res->base.format) {
+      virgl_error("Copy fallback failed due to mismatched formats %d %d\n",
+                  src_res->base.format, dst_res->base.format);
+      return;
+   }
+
+   uint64_t layer_size = (uint64_t)util_format_get_nblocks(format, box.width, box.height) * blocksize;
+   uint64_t size = layer_size * box.depth;
+   if (!size)
+      return;
+   if (size > virgl_get_iovec_size(src_res->iov, src_res->num_iovs) || size > INT32_MAX) {
+      virgl_error("Copy fallback has no guest memory to read: %" PRIu64 " bytes\n", size);
+      return;
+   }
+
+   char *data = calloc(1, size);
+   if (!data)
+      return;
+
+   offset = vrend_guest_offset(src_res, src_level, &box, &stride, &layer_stride);
+   read_transfer_data(src_res->iov, src_res->num_iovs, data, format, offset, stride, layer_stride, &box, false);
+
+   /* A later copy from this texture reads its guest memory. */
+   box.x = dstx;
+   box.y = dsty;
+   box.z = dstz;
+   offset = vrend_guest_offset(dst_res, dst_level, &box, &stride, &layer_stride);
+   write_transfer_data(&dst_res->base, dst_res->iov, dst_res->num_iovs, data, stride, &box, dst_level, offset, false);
+
+   /* The guest's 24-bit values are 32-bit ones here. */
+   if (format == VIRGL_FORMAT_Z24X8_UNORM)
+      vrend_scale_depth(data, size, 256.0);
+   if (vrend_format_is_bgra(format))
+      vrend_swizzle_data_bgra(size, data);
+
+   if (compressed)
+      glformat = tex_conv_table[format].internalformat;
+   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+   glBindTexture(dst_res->target, dst_res->gl_id);
+   switch (dst_res->target) {
+   case GL_TEXTURE_CUBE_MAP:
+      for (int i = 0; i < box.depth; i++) {
+         GLenum face = GL_TEXTURE_CUBE_MAP_POSITIVE_X + dstz + i;
+         if (compressed)
+            glCompressedTexSubImage2D(face, dst_level, dstx, dsty, box.width, box.height,
+                                      glformat, layer_size, data + i * layer_size);
+         else
+            glTexSubImage2D(face, dst_level, dstx, dsty, box.width, box.height,
+                            glformat, gltype, data + i * layer_size);
+      }
+      break;
+   case GL_TEXTURE_3D:
+   case GL_TEXTURE_2D_ARRAY:
+   case GL_TEXTURE_CUBE_MAP_ARRAY:
+      if (compressed)
+         glCompressedTexSubImage3D(dst_res->target, dst_level, dstx, dsty, dstz, box.width, box.height, box.depth,
+                                   glformat, size, data);
+      else
+         glTexSubImage3D(dst_res->target, dst_level, dstx, dsty, dstz, box.width, box.height, box.depth,
+                         glformat, gltype, data);
+      break;
+   default:
+      if (compressed)
+         glCompressedTexSubImage2D(dst_res->target, dst_level, dstx, dsty, box.width, box.height,
+                                   glformat, size, data);
+      else
+         glTexSubImage2D(dst_res->target, dst_level, dstx, dsty, box.width, box.height,
+                         glformat, gltype, data);
+      break;
+   }
+   glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+   glBindTexture(dst_res->target, 0);
+   free(data);
+}
+
 static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
                                          struct vrend_resource *dst_res,
                                          uint32_t dst_level,
@@ -10955,14 +11113,13 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
                                          const struct pipe_box *src_box)
 {
    char *tptr;
-   uint32_t total_size, src_stride, dst_stride, src_layer_stride;
+   uint32_t total_size;
    GLenum glformat, gltype;
    int elsize = util_format_get_blocksize(dst_res->base.format);
    int compressed = util_format_is_compressed(dst_res->base.format);
    int cube_slice = 1;
    uint32_t slice_size, slice_offset;
    int i;
-   struct pipe_box box;
 
    if (src_res->target == GL_TEXTURE_CUBE_MAP)
       cube_slice = 6;
@@ -10971,10 +11128,6 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
       virgl_error("Copy fallback failed due to mismatched formats %d %d\n", src_res->base.format, dst_res->base.format);
       return;
    }
-
-   box = *src_box;
-   box.depth = vrend_get_texture_depth(src_res, src_level);
-   dst_stride = util_format_get_stride(dst_res->base.format, dst_res->base.width0);
 
    /* this is ugly need to do a full GetTexImage */
    slice_size = util_format_get_nblocks(src_res->base.format, u_minify(src_res->base.width0, src_level), u_minify(src_res->base.height0, src_level)) *
@@ -10991,83 +11144,42 @@ static void vrend_resource_copy_fallback(struct vrend_resource *src_res,
    if (compressed)
       glformat = tex_conv_table[src_res->base.format].internalformat;
 
-   /* If we are on gles we need to rely on the textures backing
-    * iovec to have the data we need, otherwise we can use glGetTexture
-    */
-   if (vrend_state.use_gles) {
-      uint64_t src_offset = 0;
-      uint64_t dst_offset = 0;
-      if (src_level < VR_MAX_TEXTURE_2D_LEVELS) {
-         src_offset = src_res->mipmap_offsets[src_level];
-         dst_offset = dst_res->mipmap_offsets[src_level];
+   uint32_t read_chunk_size;
+   switch (elsize) {
+   case 1:
+   case 3:
+      glPixelStorei(GL_PACK_ALIGNMENT, 1);
+      break;
+   case 2:
+   case 6:
+      glPixelStorei(GL_PACK_ALIGNMENT, 2);
+      break;
+   case 4:
+   default:
+      glPixelStorei(GL_PACK_ALIGNMENT, 4);
+      break;
+   case 8:
+      glPixelStorei(GL_PACK_ALIGNMENT, 8);
+      break;
+   }
+   glBindTexture(src_res->target, src_res->gl_id);
+   slice_offset = 0;
+   read_chunk_size = (src_res->target == GL_TEXTURE_CUBE_MAP) ? slice_size : total_size;
+   for (i = 0; i < cube_slice; i++) {
+      GLenum ctarget = src_res->target == GL_TEXTURE_CUBE_MAP ?
+                         (GLenum)(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i) : src_res->target;
+      if (compressed) {
+         if (has_feature(feat_arb_robustness))
+            glGetnCompressedTexImageARB(ctarget, src_level, read_chunk_size, tptr + slice_offset);
+         else
+            glGetCompressedTexImage(ctarget, src_level, tptr + slice_offset);
+      } else {
+         if (has_feature(feat_arb_robustness))
+            glGetnTexImageARB(ctarget, src_level, glformat, gltype, read_chunk_size, tptr + slice_offset);
+         else
+            glGetTexImage(ctarget, src_level, glformat, gltype, tptr + slice_offset);
       }
-
-      src_stride = util_format_get_nblocksx(src_res->base.format,
-                                            u_minify(src_res->base.width0, src_level)) * elsize;
-      src_layer_stride = util_format_get_2d_size(src_res->base.format,
-                                                 src_stride,
-                                                 u_minify(src_res->base.height0, src_level));
-      read_transfer_data(src_res->iov, src_res->num_iovs, tptr,
-                         src_res->base.format, src_offset,
-                         src_stride, src_layer_stride, &box, false);
-      /* When on GLES sync the iov that backs the dst resource because
-       * we might need it in a chain copy A->B, B->C */
-      write_transfer_data(&dst_res->base, dst_res->iov, dst_res->num_iovs, tptr,
-                          dst_stride, &box, src_level, dst_offset, false);
-      /* we get values from the guest as 24-bit scaled integers
-         but we give them to the host GL and it interprets them
-         as 32-bit scaled integers, so we need to scale them here */
-      if (dst_res->base.format == VIRGL_FORMAT_Z24X8_UNORM) {
-         float depth_scale = 256.0;
-         vrend_scale_depth(tptr, total_size, depth_scale);
-      }
-
-      /* if this is a BGR* resource on GLES, the data needs to be manually swizzled to RGB* before
-       * storing in a texture. Iovec data is assumed to have the original byte-order, namely BGR*,
-       * and needs to be reordered when storing in the host's texture memory as RGB*.
-       * On the contrary, externally-stored BGR* resources are assumed to remain in BGR* format at
-       * all times.
-       */
-      if (vrend_state.use_gles && vrend_format_is_bgra(dst_res->base.format))
-         vrend_swizzle_data_bgra(total_size, tptr);
-   } else {
-      uint32_t read_chunk_size;
-      switch (elsize) {
-      case 1:
-      case 3:
-         glPixelStorei(GL_PACK_ALIGNMENT, 1);
-         break;
-      case 2:
-      case 6:
-         glPixelStorei(GL_PACK_ALIGNMENT, 2);
-         break;
-      case 4:
-      default:
-         glPixelStorei(GL_PACK_ALIGNMENT, 4);
-         break;
-      case 8:
-         glPixelStorei(GL_PACK_ALIGNMENT, 8);
-         break;
-      }
-      glBindTexture(src_res->target, src_res->gl_id);
-      slice_offset = 0;
-      read_chunk_size = (src_res->target == GL_TEXTURE_CUBE_MAP) ? slice_size : total_size;
-      for (i = 0; i < cube_slice; i++) {
-         GLenum ctarget = src_res->target == GL_TEXTURE_CUBE_MAP ?
-                            (GLenum)(GL_TEXTURE_CUBE_MAP_POSITIVE_X + i) : src_res->target;
-         if (compressed) {
-            if (has_feature(feat_arb_robustness))
-               glGetnCompressedTexImageARB(ctarget, src_level, read_chunk_size, tptr + slice_offset);
-            else
-               glGetCompressedTexImage(ctarget, src_level, tptr + slice_offset);
-         } else {
-            if (has_feature(feat_arb_robustness))
-               glGetnTexImageARB(ctarget, src_level, glformat, gltype, read_chunk_size, tptr + slice_offset);
-            else
-               glGetTexImage(ctarget, src_level, glformat, gltype, tptr + slice_offset);
-         }
-         slice_offset += slice_size;
-      }
+      slice_offset += slice_size;
    }
 
    glPixelStorei(GL_PACK_ALIGNMENT, 4);
@@ -11375,8 +11487,11 @@ static void vrend_resource_copy_region(struct vrend_context *ctx,
    if (!vrend_format_can_render(src_res->base.format) ||
        !vrend_format_can_render(dst_res->base.format)) {
       VREND_DEBUG(dbg_copy_resource, ctx, "COPY_REGION: use resource_copy_fallback\n");
-      vrend_resource_copy_fallback(src_res, dst_res, dst_level, dstx,
-                                   dsty, dstz, src_level, src_box);
+      if (vrend_state.use_gles)
+         vrend_resource_copy_from_guest(src_res, src_level, src_box, dst_res, dst_level, dstx, dsty, dstz);
+      else
+         vrend_resource_copy_fallback(src_res, dst_res, dst_level, dstx,
+                                      dsty, dstz, src_level, src_box);
       return;
    }
 

@@ -567,6 +567,13 @@ void vrend_build_format_list_common(void)
       epoxy_has_gl_extension("GL_ANGLE_texture_compression_dxt")) {
      add_compressed_formats(dxtn_formats);
      add_compressed_formats(dxtn_srgb_formats);
+  } else if (epoxy_has_gl_extension("GL_EXT_texture_compression_dxt1") &&
+             epoxy_has_gl_extension("GL_ANGLE_texture_compression_dxt3") &&
+             epoxy_has_gl_extension("GL_ANGLE_texture_compression_dxt5")) {
+     /* ANGLE lists S3TC's formats apart. */
+     add_compressed_formats(dxtn_formats);
+     if (epoxy_has_gl_extension("GL_EXT_texture_compression_s3tc_srgb"))
+        add_compressed_formats(dxtn_srgb_formats);
   }
 
   if (epoxy_has_gl_extension("GL_ARB_texture_compression_rgtc") ||
