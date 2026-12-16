@@ -54,6 +54,9 @@ struct render_context_args {
    uint32_t ctx_id;
    char ctx_name[32];
 
+   /* the descriptors its process may have, on macOS */
+   uint32_t max_files;
+
    /* render_context_main always takes ownership even on errors */
    int ctx_fd;
 };

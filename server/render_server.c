@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <getopt.h>
+#include <inttypes.h>
 #include <poll.h>
 #include <unistd.h>
 
@@ -14,11 +15,16 @@
 #include "render_context.h"
 #include "render_worker.h"
 
+#ifdef __APPLE__
+#include "render_disk.h"
+#endif
+
 #define RENDER_SERVER_MAX_WORKER_COUNT 256
 
 enum render_server_poll_type {
    RENDER_SERVER_POLL_SOCKET = 0,
    RENDER_SERVER_POLL_SIGCHLD /* optional */,
+   RENDER_SERVER_POLL_DISK /* optional */,
    RENDER_SERVER_POLL_COUNT,
 };
 
@@ -37,9 +43,30 @@ render_server_init_poll_fds(struct render_server *srv,
       .fd = sigchld_fd,
       .events = POLLIN,
    };
+   poll_fds[RENDER_SERVER_POLL_DISK] = (const struct pollfd){
+      .fd = srv->disk_fd,
+      .events = POLLIN,
+   };
 
-   return sigchld_fd >= 0 ? 2 : 1;
+   return RENDER_SERVER_POLL_COUNT;
 }
+
+#ifdef __APPLE__
+
+/* The guest's programs end, and what they wrote goes, rather than fill the Mac's disk. */
+static void
+render_server_empty_disk(struct render_server *srv)
+{
+   char drained[64];
+   while (read(srv->disk_fd, drained, sizeof(drained)) > 0)
+      ;
+   render_log("the container holds more than %" PRIu64 " bytes: ending every context",
+              srv->disk_limit);
+   render_client_end_contexts(srv->client);
+   render_disk_empty();
+}
+
+#endif
 
 static bool
 render_server_poll(UNUSED struct render_server *srv,
@@ -83,6 +110,11 @@ render_server_run(struct render_server *srv)
          if (!render_worker_jail_reap_workers(srv->worker_jail))
             return false;
       }
+
+#ifdef __APPLE__
+      if (poll_fds[RENDER_SERVER_POLL_DISK].revents)
+         render_server_empty_disk(srv);
+#endif
    }
 
    return true;
@@ -99,6 +131,9 @@ render_server_fini(struct render_server *srv)
 
    if (srv->client_fd >= 0)
       close(srv->client_fd);
+
+   if (srv->disk_fd >= 0)
+      close(srv->disk_fd);
 }
 
 static bool
@@ -113,6 +148,9 @@ render_server_parse_options(struct render_server *srv, int argc, char **argv)
       OPT_WORKER_CONTEXT_ID,
       OPT_WORKER_CONTEXT_NAME,
       OPT_WORKER_CONTEXT_FD,
+      OPT_WORKER_CONTEXT_MAX_FILES,
+      OPT_EMPTY,
+      OPT_DISK_LIMIT,
       OPT_COUNT,
    };
    static const struct option options[] = {
@@ -127,6 +165,9 @@ render_server_parse_options(struct render_server *srv, int argc, char **argv)
       { "worker-context-id", required_argument, NULL, OPT_WORKER_CONTEXT_ID },
       { "worker-context-name", required_argument, NULL, OPT_WORKER_CONTEXT_NAME },
       { "worker-context-fd", required_argument, NULL, OPT_WORKER_CONTEXT_FD },
+      { "worker-context-max-files", required_argument, NULL, OPT_WORKER_CONTEXT_MAX_FILES },
+      { "empty", no_argument, NULL, OPT_EMPTY },
+      { "disk-limit", required_argument, NULL, OPT_DISK_LIMIT },
       { NULL, 0, NULL, 0 }
    };
    static_assert(OPT_COUNT <= 'z', "");
@@ -149,6 +190,12 @@ render_server_parse_options(struct render_server *srv, int argc, char **argv)
       case OPT_WORKER_SECCOMP_MINIJAIL_LOG:
          srv->worker_seccomp_minijail_log = true;
          break;
+      case OPT_EMPTY:
+         srv->empty = true;
+         break;
+      case OPT_DISK_LIMIT:
+         srv->disk_limit = strtoull(optarg, NULL, 10);
+         break;
       case OPT_WORKER_CONTEXT_INIT_FLAGS:
          srv->context_args->init_flags = atoi(optarg);
          break;
@@ -161,6 +208,9 @@ render_server_parse_options(struct render_server *srv, int argc, char **argv)
          break;
       case OPT_WORKER_CONTEXT_FD:
          srv->context_args->ctx_fd = atoi(optarg);
+         break;
+      case OPT_WORKER_CONTEXT_MAX_FILES:
+         srv->context_args->max_files = strtoul(optarg, NULL, 10);
          break;
       default:
          render_log("unknown option specified");
@@ -218,9 +268,15 @@ render_server_init(struct render_server *srv,
    srv->state = RENDER_SERVER_STATE_RUN;
    srv->context_args = ctx_args;
    srv->client_fd = -1;
+   srv->disk_fd = -1;
 
    if (!render_server_parse_options(srv, argc, argv))
       return false;
+
+#ifdef __APPLE__
+   if (srv->empty)
+      return true;
+#endif
 
    if (srv->context_args->ctx_fd >= 0) {
       assert(srv->client_fd < 0);
@@ -250,6 +306,21 @@ render_server_init(struct render_server *srv,
       goto fail;
    }
 
+#ifdef __APPLE__
+   if (srv->disk_limit) {
+      const uint64_t size = render_disk_size();
+      if (size > srv->disk_limit && !render_disk_empty()) {
+         render_log("the container holds %" PRIu64 " bytes and can't be emptied", size);
+         goto fail;
+      }
+      srv->disk_fd = render_disk_watch(srv->disk_limit);
+      if (srv->disk_fd < 0) {
+         render_log("failed to watch the container's size");
+         goto fail;
+      }
+   }
+#endif
+
    srv->client = render_client_create(srv, srv->client_fd);
    if (!srv->client) {
       render_log("failed to create client");
@@ -271,6 +342,11 @@ render_server_main(int argc, char **argv, struct render_context_args *ctx_args)
    struct render_server srv;
    if (!render_server_init(&srv, argc, argv, ctx_args))
       return false;
+
+#ifdef __APPLE__
+   if (srv.empty)
+      return render_disk_empty();
+#endif
 
    const bool ok = render_server_run(&srv);
    render_server_fini(&srv);

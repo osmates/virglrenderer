@@ -24,6 +24,11 @@ struct render_server {
    const char *worker_seccomp_bpf;
    const char *worker_seccomp_minijail_policy;
    bool worker_seccomp_minijail_log;
+   /* empty the container and exit */
+   bool empty;
+   /* the most the container may hold on disk, 0 for no limit */
+   uint64_t disk_limit;
+   int disk_fd;
 
    struct render_worker_jail *worker_jail;
 

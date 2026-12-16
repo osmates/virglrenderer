@@ -14,6 +14,11 @@ virgl_render_server_sources = [
 
 virgl_render_server_depends = [libvirglrenderer_dep, epoll_dep, drm_uapi_dep]
 
+if host_machine.system() == 'darwin'
+   virgl_render_server_sources += ['render_disk.c']
+   virgl_render_server_depends += [dependency('appleframeworks', modules: ['CoreFoundation'])]
+endif
+
 if with_render_server_worker == 'thread'
    virgl_render_server_depends += [thread_dep]
 elif with_render_server_worker == 'minijail'

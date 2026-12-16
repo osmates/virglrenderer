@@ -3,6 +3,12 @@
  * SPDX-License-Identifier: MIT
  */
 
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+/* the kernel's list, whose name util/list.h takes */
+#undef LIST_ENTRY
+#endif
+
 #include "render_client.h"
 
 #include <unistd.h>
@@ -27,6 +33,7 @@
  */
 struct render_context_record {
    uint32_t ctx_id;
+   uint32_t max_files;
    struct render_worker *worker;
 
    struct list_head head;
@@ -77,11 +84,49 @@ render_client_clear_records(struct render_client *client)
       render_client_remove_record(client, rec);
 }
 
+void
+render_client_end_contexts(struct render_client *client)
+{
+   render_client_clear_records(client);
+}
+
+#ifdef __APPLE__
+
+/* Twice the 4096 allocations a Vulkan device offers, each one a descriptor. */
+#define RENDER_CLIENT_CONTEXT_MAX_FILES 8192
+#define RENDER_CLIENT_CONTEXT_MIN_FILES 256
+
+/* The contexts share a quarter of the Mac's descriptors, and each has a few. */
+static uint32_t
+render_client_get_context_files(const struct render_client *client)
+{
+   int mac_files = 0;
+   size_t size = sizeof(mac_files);
+   uint64_t files = 1 << 16;
+   if (!sysctlbyname("kern.maxfiles", &mac_files, &size, NULL, 0) && mac_files > 0)
+      files = (uint64_t)mac_files / 4;
+
+   list_for_each_entry (struct render_context_record, rec, &client->context_records, head)
+      files -= MIN2(files, rec->max_files);
+   return (uint32_t)CLAMP(files, RENDER_CLIENT_CONTEXT_MIN_FILES, RENDER_CLIENT_CONTEXT_MAX_FILES);
+}
+
+#else
+
+static uint32_t
+render_client_get_context_files(UNUSED const struct render_client *client)
+{
+   return 0;
+}
+
+#endif
+
 static void
 init_context_args(struct render_context_args *ctx_args,
                   uint32_t init_flags,
                   const struct render_client_op_create_context_request *req,
-                  int ctx_fd)
+                  int ctx_fd,
+                  uint32_t max_files)
 {
    /* A worker services a single context, so it only needs that context's
     * backend. */
@@ -103,6 +148,7 @@ init_context_args(struct render_context_args *ctx_args,
       .init_flags = worker_flags,
       .ctx_id = req->ctx_id,
       .ctx_fd = ctx_fd,
+      .max_files = max_files,
    };
 
    static_assert(sizeof(ctx_args->ctx_name) == sizeof(req->ctx_name), "");
@@ -144,7 +190,8 @@ render_client_create_context(struct render_client *client,
    int remote_fd = socket_fds[1];
 
    struct render_context_args ctx_args;
-   init_context_args(&ctx_args, client->init_flags, req, ctx_fd);
+   init_context_args(&ctx_args, client->init_flags, req, ctx_fd,
+                     render_client_get_context_files(client));
 
 #ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
    rec->worker = render_worker_create(srv->worker_jail, render_client_worker_thread,
@@ -165,6 +212,7 @@ render_client_create_context(struct render_client *client,
    }
 
    rec->ctx_id = req->ctx_id;
+   rec->max_files = ctx_args.max_files;
    list_addtail(&rec->head, &client->context_records);
 
    if (!render_worker_is_record(rec->worker)) {

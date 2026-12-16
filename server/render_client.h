@@ -27,6 +27,10 @@ render_client_create(struct render_server *srv, int client_fd);
 void
 render_client_destroy(struct render_client *client);
 
+/* Ends every context's worker. */
+void
+render_client_end_contexts(struct render_client *client);
+
 bool
 render_client_dispatch(struct render_client *client);
 

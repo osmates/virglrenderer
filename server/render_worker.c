@@ -462,7 +462,9 @@ render_worker_spawn(const struct render_context_args *ctx_args)
    char fd_str[16];
    char id_str[16];
    char flags_str[16];
+   char files_str[16];
    snprintf(fd_str, sizeof(fd_str), "%d", ctx_args->ctx_fd);
+   snprintf(files_str, sizeof(files_str), "%u", ctx_args->max_files);
    snprintf(id_str, sizeof(id_str), "%u", ctx_args->ctx_id);
    snprintf(flags_str, sizeof(flags_str), "%u", ctx_args->init_flags);
 
@@ -476,6 +478,8 @@ render_worker_spawn(const struct render_context_args *ctx_args)
       flags_str,
       "--worker-context-name",
       (char *)ctx_args->ctx_name,
+      "--worker-context-max-files",
+      files_str,
       NULL,
    };
 

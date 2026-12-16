@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -513,6 +514,38 @@ render_context_init(struct render_context *ctx, const struct render_context_args
    return true;
 }
 
+#if defined(__APPLE__) && defined(ENABLE_RENDER_SERVER_WORKER_PROCESS)
+
+/* One file of a shader cache. */
+#define RENDER_CONTEXT_MAX_FILE_SIZE (1ull << 30)
+
+static bool
+render_context_limit_resources(const struct render_context_args *args)
+{
+   /* A context starts no program, and App Sandbox alone would let it. Nor does it
+    * lock pages of a file, which its footprint leaves out. */
+   const struct {
+      int resource;
+      rlim_t most;
+   } limits[] = {
+      { RLIMIT_NPROC, 0 },
+      { RLIMIT_MEMLOCK, 0 },
+      { RLIMIT_NOFILE, args->max_files },
+      { RLIMIT_FSIZE, RENDER_CONTEXT_MAX_FILE_SIZE },
+   };
+   for (size_t i = 0; i < ARRAY_SIZE(limits); i++) {
+      if (setrlimit(limits[i].resource, &(struct rlimit){ limits[i].most, limits[i].most })) {
+         render_log("failed to limit resource %d: %s", limits[i].resource, strerror(errno));
+         return false;
+      }
+   }
+   /* a write past the limit fails and ends nothing */
+   signal(SIGXFSZ, SIG_IGN);
+   return true;
+}
+
+#endif
+
 bool
 render_context_main(const struct render_context_args *args)
 {
@@ -521,11 +554,7 @@ render_context_main(const struct render_context_args *args)
    assert(args->valid && args->ctx_id && args->ctx_fd >= 0);
 
 #if defined(__APPLE__) && defined(ENABLE_RENDER_SERVER_WORKER_PROCESS)
-   /* A context starts no program, and App Sandbox alone would let it. Nor does it
-    * lock pages of a file, which its footprint leaves out. */
-   if (setrlimit(RLIMIT_NPROC, &(struct rlimit){ 0, 0 }) ||
-       setrlimit(RLIMIT_MEMLOCK, &(struct rlimit){ 0, 0 })) {
-      render_log("failed to forbid processes and locked memory: %s", strerror(errno));
+   if (!render_context_limit_resources(args)) {
       close(args->ctx_fd);
       return false;
    }
