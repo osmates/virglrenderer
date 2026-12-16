@@ -149,7 +149,6 @@ render_server_parse_options(struct render_server *srv, int argc, char **argv)
       OPT_WORKER_CONTEXT_ID,
       OPT_WORKER_CONTEXT_NAME,
       OPT_WORKER_CONTEXT_FD,
-      OPT_WORKER_CONTEXT_MAX_FILES,
       OPT_EMPTY,
       OPT_DISK_LIMIT,
       OPT_COUNT,
@@ -166,7 +165,6 @@ render_server_parse_options(struct render_server *srv, int argc, char **argv)
       { "worker-context-id", required_argument, NULL, OPT_WORKER_CONTEXT_ID },
       { "worker-context-name", required_argument, NULL, OPT_WORKER_CONTEXT_NAME },
       { "worker-context-fd", required_argument, NULL, OPT_WORKER_CONTEXT_FD },
-      { "worker-context-max-files", required_argument, NULL, OPT_WORKER_CONTEXT_MAX_FILES },
       { "empty", no_argument, NULL, OPT_EMPTY },
       { "disk-limit", required_argument, NULL, OPT_DISK_LIMIT },
       { NULL, 0, NULL, 0 }
@@ -209,9 +207,6 @@ render_server_parse_options(struct render_server *srv, int argc, char **argv)
          break;
       case OPT_WORKER_CONTEXT_FD:
          srv->context_args->ctx_fd = atoi(optarg);
-         break;
-      case OPT_WORKER_CONTEXT_MAX_FILES:
-         srv->context_args->max_files = strtoul(optarg, NULL, 10);
          break;
       default:
          render_log("unknown option specified");

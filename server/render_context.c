@@ -3,6 +3,12 @@
  * SPDX-License-Identifier: MIT
  */
 
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+/* the kernel's list, whose name util/list.h takes */
+#undef LIST_ENTRY
+#endif
+
 #include "render_context.h"
 
 #include <errno.h>
@@ -518,9 +524,23 @@ render_context_init(struct render_context *ctx, const struct render_context_args
 
 /* One file of a shader cache. */
 #define RENDER_CONTEXT_MAX_FILE_SIZE (1ull << 30)
+/* Twice the 4096 allocations a Vulkan device offers, each one a descriptor. */
+#define RENDER_CONTEXT_MAX_FILES 8192
+
+/* The worker ends a context when a machine's together hold more than a quarter of
+ * the Mac's descriptors, so one has no more than that. */
+static rlim_t
+render_context_get_max_files(void)
+{
+   int mac_files = 0;
+   size_t size = sizeof(mac_files);
+   if (sysctlbyname("kern.maxfiles", &mac_files, &size, NULL, 0) || mac_files <= 0)
+      return RENDER_CONTEXT_MAX_FILES;
+   return MIN2((rlim_t)mac_files / 4, RENDER_CONTEXT_MAX_FILES);
+}
 
 static bool
-render_context_limit_resources(const struct render_context_args *args)
+render_context_limit_resources(void)
 {
    /* A context starts no program, and App Sandbox alone would let it. Nor does it
     * lock pages of a file, which its footprint leaves out. */
@@ -530,7 +550,7 @@ render_context_limit_resources(const struct render_context_args *args)
    } limits[] = {
       { RLIMIT_NPROC, 0 },
       { RLIMIT_MEMLOCK, 0 },
-      { RLIMIT_NOFILE, args->max_files },
+      { RLIMIT_NOFILE, render_context_get_max_files() },
       { RLIMIT_FSIZE, RENDER_CONTEXT_MAX_FILE_SIZE },
    };
    for (size_t i = 0; i < ARRAY_SIZE(limits); i++) {
@@ -554,7 +574,7 @@ render_context_main(const struct render_context_args *args)
    assert(args->valid && args->ctx_id && args->ctx_fd >= 0);
 
 #if defined(__APPLE__) && defined(ENABLE_RENDER_SERVER_WORKER_PROCESS)
-   if (!render_context_limit_resources(args)) {
+   if (!render_context_limit_resources()) {
       close(args->ctx_fd);
       return false;
    }
