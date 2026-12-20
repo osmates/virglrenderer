@@ -60,6 +60,7 @@
 
 #include "virglrenderer.h"
 #include "virtgpu_drm.h"
+#include "rocm/hsakmt_device.h"
 
 #include "virgl_context.h"
 #include "virgl_fence.h"
@@ -80,6 +81,7 @@ struct global_state {
    bool proxy_initialized;
    bool external_winsys_initialized;
    bool drm_initialized;
+   bool vhsakmt_initialized;
    bool fence_initialized;
 };
 
@@ -235,6 +237,10 @@ void virgl_renderer_fill_caps(uint32_t set, uint32_t version,
          proxy_get_capset(set, caps);
       break;
 #endif
+   case VIRGL_RENDERER_CAPSET_HSAKMT:
+      if (state.vhsakmt_initialized)
+         vhsakmt_device_get_capset(set, caps);
+      break;
    default:
       break;
    }
@@ -314,6 +320,11 @@ int virgl_renderer_context_create_with_flags(uint32_t ctx_id,
       ctx = proxy_context_create(ctx_id, ctx_flags, nlen, name);
       break;
 #endif
+   case VIRGL_RENDERER_CAPSET_HSAKMT:
+      if (!state.vhsakmt_initialized)
+         return EINVAL;
+      ctx = vhsakmt_device_create(nlen, name);
+      break;
    default:
       return EINVAL;
       break;
@@ -485,7 +496,7 @@ int virgl_renderer_transfer_read_iov(uint32_t handle, uint32_t ctx_id,
    struct virgl_resource *res = virgl_resource_lookup(handle);
    struct vrend_transfer_info transfer_info;
 
-   if (!res)
+   if (!res || res->readonly)
       return EINVAL;
 
    transfer_info.level = level;
@@ -641,6 +652,11 @@ void virgl_renderer_ctx_attach_resource(int ctx_id, int res_handle)
    struct virgl_resource *res = virgl_resource_lookup(res_handle);
    if (!ctx || !res)
       return;
+   if (res->readonly && !ctx->supports_readonly) {
+      virgl_error("%s: context %d cannot use read-only resource %d\n",
+                  __func__, ctx_id, res_handle);
+      return;
+   }
    ctx->attach_resource(ctx, res);
 }
 
@@ -767,6 +783,10 @@ void virgl_renderer_get_cap_set(uint32_t cap_set, uint32_t *max_ver,
       *max_size = proxy_get_capset(cap_set, NULL);
       break;
 #endif
+   case VIRGL_RENDERER_CAPSET_HSAKMT:
+      *max_ver = 1;
+      *max_size = vhsakmt_device_get_capset(cap_set, NULL);
+      break;
    default:
       *max_ver = 0;
       *max_size = 0;
@@ -1008,6 +1028,9 @@ void virgl_renderer_cleanup(UNUSED void *cookie)
       vrend_renderer_fini();
 #endif
 
+   if (state.vhsakmt_initialized)
+      vhsakmt_device_fini();
+
    if (state.fence_initialized)
       virgl_fence_table_cleanup();
 
@@ -1196,6 +1219,13 @@ int virgl_renderer_init(void *cookie, int flags, struct virgl_renderer_callbacks
       state.drm_initialized = true;
    }
 
+   if ((flags & VIRGL_RENDERER_USE_ROCM) && !state.vhsakmt_initialized) {
+      ret = vhsakmt_device_init();
+      if (ret)
+         goto fail;
+      state.vhsakmt_initialized = true;
+   }
+
    if (!state.fence_initialized) {
       ret = virgl_fence_table_init();
       if (ret) {
@@ -1261,6 +1291,9 @@ void virgl_renderer_reset(void)
    if (state.vrend_initialized)
       vrend_renderer_reset();
 #endif
+
+   if (state.vrend_initialized)
+      vhsakmt_device_reset();
 
    if (state.drm_initialized)
       drm_renderer_reset();
@@ -1426,6 +1459,10 @@ int virgl_renderer_resource_create_blob(const struct virgl_renderer_resource_cre
       return -EINVAL;
    }
 
+   if ((args->blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_READONLY) &&
+       args->blob_mem != VIRGL_RENDERER_BLOB_MEM_GUEST)
+      return -EINVAL;
+
    /* user resource id must be greater than 0 */
    if (args->res_handle == 0)
       return -EINVAL;
@@ -1453,6 +1490,7 @@ int virgl_renderer_resource_create_blob(const struct virgl_renderer_resource_cre
          return -ENOMEM;
 
       res->map_info = VIRGL_RENDERER_MAP_CACHE_CACHED;
+      res->readonly = args->blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_READONLY;
       return 0;
    }
 
@@ -1467,6 +1505,12 @@ int virgl_renderer_resource_create_blob(const struct virgl_renderer_resource_cre
    if (blob.type == VIRGL_RESOURCE_OPAQUE_HANDLE) {
       assert(!(args->blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE));
       res = virgl_resource_create_from_opaque_handle(ctx, args->res_handle, blob.u.opaque_handle);
+      if (!res)
+         return -ENOMEM;
+   } else if (blob.type == VIRGL_RESOURCE_VA_HANDLE) {
+      res = virgl_resource_create_from_va_handle(
+         args->res_handle, blob.u.va_handle, blob.va_owner, blob.va_release,
+         args->blob_flags & VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE);
       if (!res)
          return -ENOMEM;
    } else if (blob.type != VIRGL_RESOURCE_FD_INVALID) {
@@ -1545,6 +1589,13 @@ int virgl_renderer_resource_map(uint32_t res_handle, void **out_map, uint64_t *o
       case VIRGL_RESOURCE_FD_OPAQUE:
          ret = vkr_allocator_resource_map(res, &map, &map_size);
          break;
+      case VIRGL_RESOURCE_VA_HANDLE:
+         /* Return the virtual address resource already has, no need for mapping. */
+         if (!res->va_mappable)
+            return -EINVAL;
+         map = res->va_handle;
+         map_size = res->map_size;
+         break;
       case VIRGL_RESOURCE_OPAQUE_HANDLE:
          map = ctx->resource_map(ctx, res, NULL, PROT_WRITE | PROT_READ, MAP_SHARED);
          map_size = res->map_size;
@@ -1605,6 +1656,7 @@ int virgl_renderer_resource_map_fixed(uint32_t res_handle, void *addr)
          break;
       case VIRGL_RESOURCE_FD_OPAQUE:
       case VIRGL_RESOURCE_FD_INVALID:
+      case VIRGL_RESOURCE_VA_HANDLE:
          /* Avoid a default case so that -Wswitch will tell us at compile time
           * if a new virgl resource type is added without being handled here.
           */
@@ -1654,6 +1706,9 @@ int virgl_renderer_resource_unmap(uint32_t res_handle)
           */
          ret = -EINVAL;
          break;
+      case VIRGL_RESOURCE_VA_HANDLE:
+         /* Do nothing because the virtual address is not obtained from mapping. */
+         break;
       }
    }
 
@@ -1697,6 +1752,7 @@ virgl_renderer_resource_export_blob(uint32_t res_id, uint32_t *fd_type, int *fd)
       break;
    case VIRGL_RESOURCE_OPAQUE_HANDLE:
    case VIRGL_RESOURCE_FD_INVALID:
+   case VIRGL_RESOURCE_VA_HANDLE:
       /* Avoid a default case so that -Wswitch will tell us at compile time if a
        * new virgl resource type is added without being handled here.
        */

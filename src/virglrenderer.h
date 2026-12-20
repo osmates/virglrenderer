@@ -169,8 +169,10 @@ struct virgl_renderer_callbacks {
 /* Blob allocations must be done by guest from dedicated heap (Host visible memory). */
 #define VIRGL_RENDERER_USE_GUEST_VRAM (1 << 14)
 
+#define VIRGL_RENDERER_USE_ROCM (1 << 15)
+
 /* Enable Neptune renderer (D3D11/D3D12 virtualization), in the render server. */
-#define VIRGL_RENDERER_NEPTUNE       (1 << 15)
+#define VIRGL_RENDERER_NEPTUNE       (1 << 18)
 /* The same flag, named by what it renders. */
 #define VIRGL_RENDERER_D3D           VIRGL_RENDERER_NEPTUNE
 
@@ -481,6 +483,7 @@ VIRGL_EXPORT int virgl_renderer_context_create_with_flags(uint32_t ctx_id,
 #define VIRGL_RENDERER_BLOB_FLAG_USE_MAPPABLE     0x0001
 #define VIRGL_RENDERER_BLOB_FLAG_USE_SHAREABLE    0x0002
 #define VIRGL_RENDERER_BLOB_FLAG_USE_CROSS_DEVICE 0x0004
+#define VIRGL_RENDERER_BLOB_FLAG_USE_READONLY     0x0008
 
 struct virgl_renderer_resource_create_blob_args
 {
