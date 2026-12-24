@@ -365,21 +365,21 @@ render_context_dispatch(struct render_context *ctx)
    assert((unsigned int)req_fd_count <= ARRAY_SIZE(req_fds));
 
    if (req.header.op >= RENDER_CONTEXT_OP_COUNT) {
-      render_log("invalid context op %d", req.header.op);
+      render_warn("invalid context op %d", req.header.op);
       goto fail;
    }
 
    const struct render_context_dispatch_entry *entry =
       &render_context_dispatch_table[req.header.op];
    if (entry->expect_size != req_size || entry->max_fd_count < req_fd_count) {
-      render_log("invalid request size (%zu) or fd count (%d) for context op %d",
-                 req_size, req_fd_count, req.header.op);
+      render_warn("invalid request size (%zu) or fd count (%d) for context op %d",
+                  req_size, req_fd_count, req.header.op);
       goto fail;
    }
 
    const bool ok = entry->dispatch(ctx, &req, req_fds, req_fd_count);
    if (!ok) {
-      render_log("failed to dispatch context op %d", req.header.op);
+      render_warn("failed to dispatch context op %d", req.header.op);
       goto fail;
    }
 

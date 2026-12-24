@@ -278,6 +278,11 @@ render_worker_jail_reap_any_worker(struct render_worker_jail *jail, bool block)
    list_for_each_entry (struct render_worker, worker, &jail->workers, head) {
       if (worker->pid == pid) {
          worker->reaped = true;
+         if (!worker->destroyed) {
+            render_warn("context process %d ended first: %s %d", pid,
+                        siginfo.si_code == CLD_EXITED ? "exit code" : "signal",
+                        siginfo.si_status);
+         }
          return worker;
       }
    }
