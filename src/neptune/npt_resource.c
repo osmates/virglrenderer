@@ -664,7 +664,7 @@ npt_resource_map_pinned(struct npt_context *ctx,
       return NPT_E_INVALIDARG;
    }
 
-   /* Memcpy bound for READ (and matching WRITE on the Unmap path):
+   /* Memcpy bound for the prefill (and matching WRITE on the Unmap path):
     *   1. textures: the D3D pitches over the guest's row/slice extent,
     *      every slice but the last at the full DepthPitch (a DepthPitch
     *      below one slice is treated as unpadded);
@@ -695,7 +695,13 @@ npt_resource_map_pinned(struct npt_context *ctx,
    const bool external = external_cookie != NPT_EXTERNAL_COOKIE_NONE;
    const uint32_t mapped_size = external ? 0 : (uint32_t)bound;
 
-   if ((access_flags & NPT_MAP_ACCESS_READ) && !external)
+   /* UNMAP copies the whole slot back, so a write map starts from the
+    * contents too: D3D keeps what the caller leaves unwritten. */
+   const bool prefill =
+      (access_flags & NPT_MAP_ACCESS_READ) ||
+      !(access_flags & (NPT_MAP_ACCESS_DISCARD | NPT_MAP_ACCESS_NO_OVERWRITE |
+                        NPT_MAP_ACCESS_PERSISTENT));
+   if (prefill && !external)
       memcpy((uint8_t *)shmem_res->u.data + shmem_offset, mapped.pData,
              mapped_size);
 

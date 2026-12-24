@@ -662,6 +662,46 @@ test_map_d3d11_texture_past_32_bits(void)
    return 1;
 }
 
+/* A write map that discards nothing keeps the bytes the guest leaves alone,
+ * whatever its slot held before. */
+static int
+test_map_write_keeps_the_rest(void)
+{
+   struct npt_context *ctx = make_context();
+   EXPECT(ctx);
+   struct fake *dc = fake_new(ctx11_vtbl, 0);
+   struct fake *tex = texture11(16, 16, 28, SHM_SIZE);
+   tex->row_pitch = 64;
+   tex->depth_pitch = 1024;
+   struct fake *buf = buffer12(4096, SHM_SIZE);
+   npt_context_register_object(ctx, 20, dc, NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+   npt_context_register_object(ctx, 23, tex, NPT_OBJECT_TYPE_ID3D11TEXTURE2D);
+   npt_context_register_object(ctx, 30, buf, NPT_OBJECT_TYPE_ID3D12RESOURCE);
+
+   uint32_t mapped_size = 0;
+   memset(shm(ctx), 0x55, SHM_SIZE);
+   EXPECT(map(ctx, 20, 23, NPT_MAP_ACCESS_WRITE, SHM_SIZE, 16,
+              &mapped_size) == NPT_S_OK);
+   memset(shm(ctx), 0x11, 16);
+   EXPECT(unmap(ctx, 20, 23, SHM_SIZE) == NPT_S_OK);
+   EXPECT(tex->mem[0] == 0x11 && tex->mem[15] == 0x11);
+   EXPECT(untouched(tex->mem, 16, SHM_SIZE));
+
+   memset(shm(ctx), 0x55, SHM_SIZE);
+   EXPECT(map(ctx, 0, 30, NPT_MAP_ACCESS_WRITE, SHM_SIZE, 0,
+              &mapped_size) == NPT_S_OK);
+   memset(shm(ctx), 0x11, 16);
+   EXPECT(unmap(ctx, 0, 30, SHM_SIZE) == NPT_S_OK);
+   EXPECT(buf->mem[0] == 0x11 && buf->mem[15] == 0x11);
+   EXPECT(untouched(buf->mem, 16, SHM_SIZE));
+
+   npt_context_destroy(ctx);
+   fake_free(buf);
+   fake_free(tex);
+   fake_free(dc);
+   return 1;
+}
+
 static int
 test_unmap_after_the_buffer_moved(void)
 {
@@ -817,6 +857,7 @@ main(void)
    RUN_TEST(test_map_d3d12_texture_refused);
    RUN_TEST(test_map_d3d11_texture_bounded_by_pitches);
    RUN_TEST(test_map_d3d11_texture_past_32_bits);
+   RUN_TEST(test_map_write_keeps_the_rest);
    RUN_TEST(test_unmap_after_the_buffer_moved);
    RUN_TEST(test_unmap_window_past_the_memory);
    RUN_TEST(test_release_ends_the_mapping);
