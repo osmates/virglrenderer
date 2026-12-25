@@ -740,9 +740,36 @@ void
 npt_ring_watch_add(struct npt_ring *ring, struct npt_ring_watch *watch)
 {
    mtx_lock(&ring->watch_mutex);
-   list_addtail(&watch->head, &ring->watch);
+   struct list_head *after = &ring->watch;
+   list_for_each_entry_rev(struct npt_ring_watch, w, &ring->watch, head) {
+      if (npt_seqno_ge(watch->seqno, w->seqno)) {
+         after = &w->head;
+         break;
+      }
+   }
+   list_add(&watch->head, after);
    atomic_store_explicit(&ring->watch_pending, true, memory_order_release);
    mtx_unlock(&ring->watch_mutex);
+}
+
+struct npt_resource *
+npt_ring_find_retired(struct npt_ring *ring, uint32_t res_id)
+{
+   if (!ring || !atomic_load_explicit(&ring->watch_pending, memory_order_acquire))
+      return NULL;
+
+   struct npt_resource *res = NULL;
+   const uint32_t head = npt_ring_load_head(ring);
+   mtx_lock(&ring->watch_mutex);
+   list_for_each_entry(struct npt_ring_watch, w, &ring->watch, head) {
+      if (w->resource && w->resource->res_id == res_id &&
+          !npt_seqno_ge(head, w->seqno)) {
+         res = w->resource;
+         break;
+      }
+   }
+   mtx_unlock(&ring->watch_mutex);
+   return res;
 }
 
 /* Move every watch whose position `head` has reached (all of them when
@@ -910,10 +937,14 @@ void
 npt_ring_stop_and_destroy(struct npt_context *ctx, struct npt_ring *ring)
 {
    npt_ring_stop(ring);
+   struct list_head settled;
+   list_inithead(&settled);
    mtx_lock(&ctx->ring_mutex);
    npt_ring_wait_unpinned_locked(ctx, ring);
+   npt_ring_detach_watches(ring, 0, true, &settled);
    npt_ring_destroy(ring);
    mtx_unlock(&ctx->ring_mutex);
+   npt_ring_settle_list(ctx, &settled);
 }
 
 /* Caller holds ctx->ring_mutex, which is dropped while waiting.  Returns

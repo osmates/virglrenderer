@@ -129,11 +129,10 @@ struct npt_ring {
     * taken under ctx->ring_mutex, which a destroy waits out. */
    atomic_uint peer_pins;
 
-   /* Deferred COM_RELEASEs waiting for THIS ring's head to pass a
-    * position, sorted by that position (snapshots of the tail are taken
-    * in decode order).  The decode loop checks the first entry after
-    * every head publish; guarded by watch_mutex.  A destroyed ring
-    * settles every entry (its bytes were drained by DESTROY_RING). */
+   /* Deferred COM_RELEASEs and resource destroys waiting for THIS ring's
+    * head to pass a position, sorted by that position.  The decode loop
+    * checks the first entry after every head publish; guarded by
+    * watch_mutex.  A destroyed ring settles every entry. */
    mtx_t watch_mutex;
    struct list_head watch;
    atomic_bool watch_pending;
@@ -144,6 +143,7 @@ struct npt_ring {
 struct npt_ring_watch {
    struct list_head head;
    struct npt_deferred_release *release;
+   struct npt_resource *resource;   /* a destroyed one, or NULL */
    uint32_t seqno;
 };
 
@@ -221,6 +221,13 @@ npt_ring_wait_unpinned_locked(struct npt_context *ctx, struct npt_ring *ring);
 /* Teardown of a ring the guest sent no DESTROY_RING for. */
 void
 npt_ring_stop_and_destroy(struct npt_context *ctx, struct npt_ring *ring);
+
+/* What `res_id` named when the guest published the command this ring now
+ * decodes, if the guest destroyed it since: the earliest such destroy the
+ * ring has not passed.  Only the ring's own thread settles its watches, so
+ * the resource stays until that command is done.  `ring` may be NULL. */
+struct npt_resource *
+npt_ring_find_retired(struct npt_ring *ring, uint32_t res_id);
 
 struct npt_ring *
 npt_ring_lookup_wait_locked(struct npt_context *ctx, uint64_t ring_id);

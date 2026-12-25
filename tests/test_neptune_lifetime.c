@@ -557,7 +557,8 @@ test_object_released_under_a_call(void)
 
 static mtx_t device_lock;
 static uint8_t *buffer_mem;
-static atomic_int discards, pause_map, paused;
+static atomic_int discards, pause_map, paused, copies;
+static uint8_t copied[8];
 
 static HRESULT NPT_STDMETHODCALLTYPE
 same_qi(void *self, const GUID *riid, void **out)
@@ -651,6 +652,7 @@ buffer_unmap(void *self, void *res, UINT sub)
    (void)self;
    (void)res;
    (void)sub;
+   copied[atomic_fetch_add(&copies, 1) % 8] = buffer_mem[MAP_SIZE - 1];
 }
 
 static void *const map_buffer_vtbl[] = {
@@ -722,6 +724,60 @@ test_unmap_while_another_ring_discards(void)
    return 1;
 }
 
+/* The Windows driver frees a texture's pool blob right behind the UNMAP that
+ * copies out of it, and may give its id to the next blob at once. */
+static int
+test_unmap_behind_its_memorys_destroy(void)
+{
+   const uint32_t discard = NPT_MAP_ACCESS_WRITE | NPT_MAP_ACCESS_DISCARD;
+   static void *const *context = map_context_vtbl;
+   static void *const *buffer = map_buffer_vtbl;
+   struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+   EXPECT(ctx && make_ring(ctx, TARGET) && make_ring(ctx, TARGET + 1));
+   mtx_init(&device_lock, mtx_plain | mtx_recursive);
+   buffer_mem = malloc(MAP_SIZE);
+   npt_context_register_object(ctx, 20, &context,
+                               NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+   npt_context_register_object(ctx, 21, &buffer,
+                               NPT_OBJECT_TYPE_ID3D11BUFFER);
+   npt_context_register_object(ctx, 22, new_fake(context_vtbl, true),
+                               NPT_OBJECT_TYPE_ID3D11DEVICECONTEXT);
+
+   struct npt_command_header flush = { .cmd_type = FLUSH,
+                                       .cmd_size = sizeof(flush),
+                                       .object_id = 22 };
+   send(ctx, TARGET, &flush, sizeof(flush));
+   EXPECT(wait_for(&entered));
+
+   /* Three blobs by one id, the last still there, while the ring is held. */
+   for (int i = 1; i <= 3; i++) {
+      EXPECT(make_shm(ctx, DATA_SHM_ID));
+      memset(shm(ctx, DATA_SHM_ID), i, MAP_SIZE);
+      SEND_UNMAP(ctx, TARGET, discard);
+      if (i == 3)
+         break;
+      npt_context_destroy_resource(ctx, DATA_SHM_ID);
+      EXPECT(!npt_context_get_resource(ctx, DATA_SHM_ID));
+   }
+
+   /* A ring that was not behind takes the id as it is now. */
+   atomic_store(&copies, 0);
+   SEND_UNMAP(ctx, TARGET + 1, discard);
+   EXPECT(wait_drained(ctx, TARGET + 1));
+   EXPECT(atomic_load(&copies) == 1 && copied[0] == 3);
+
+   atomic_store(&open_gate, 1);
+   EXPECT(wait_drained(ctx, TARGET));
+   EXPECT(atomic_load(&copies) == 4);
+   EXPECT(copied[1] == 1 && copied[2] == 2 && copied[3] == 3);
+   EXPECT(!ctx->cs_fatal_error);
+
+   npt_context_destroy(ctx);
+   free(buffer_mem);
+   mtx_destroy(&device_lock);
+   return 1;
+}
+
 static int
 test_reply_stream_set_while_its_memory_goes(void)
 {
@@ -780,6 +836,7 @@ main(void)
    RUN_TEST(test_feedback_poll_outlives_its_slot);
    RUN_TEST(test_query_poll_outlives_its_context);
    RUN_TEST(test_unmap_while_another_ring_discards);
+   RUN_TEST(test_unmap_behind_its_memorys_destroy);
    RUN_TEST(test_reply_stream_set_while_its_memory_goes);
    RUN_TEST(test_object_released_under_a_call);
    printf("%d/%d passed\n", tests_run - tests_failed, tests_run);

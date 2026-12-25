@@ -170,10 +170,12 @@ npt_context_free_detached_resource(struct npt_resource *res)
 struct npt_resource *
 npt_context_pin_resource(struct npt_context *ctx, uint32_t res_id)
 {
+   struct npt_resource *retired = npt_ring_find_retired(npt_ring_current(), res_id);
+
    mtx_lock(&ctx->resource_mutex);
    const struct hash_entry *entry =
-      _mesa_hash_table_search(ctx->resource_table, &res_id);
-   struct npt_resource *res = entry ? entry->data : NULL;
+      retired ? NULL : _mesa_hash_table_search(ctx->resource_table, &res_id);
+   struct npt_resource *res = entry ? entry->data : retired;
    if (res)
       res->pin_count++;
    mtx_unlock(&ctx->resource_mutex);
@@ -199,15 +201,10 @@ npt_context_unpin_resource(struct npt_context *ctx, struct npt_resource *res)
    assert(res->pin_count > 0);
    res->pin_count--;
    const bool free_now = res->zombie && res->pin_count == 0;
-   const uint32_t res_id = res->res_id;
    mtx_unlock(&ctx->resource_mutex);
 
-   if (free_now) {
-      npt_log("last pin on destroyed res %u dropped; completing deferred "
-              "free", res_id);
-      if (!npt_context_cache_shm(ctx, res))
-         npt_context_free_detached_resource(res);
-   }
+   if (free_now && !npt_context_cache_shm(ctx, res))
+      npt_context_free_detached_resource(res);
 }
 
 /* Overrides are set only where the default dispatcher cannot cope:
@@ -1806,12 +1803,13 @@ npt_context_hold_self(struct npt_context *ctx, struct npt_cs_decoder *dec,
 }
 
 /* ---------------------------------------------------------------------- */
-/* Deferred COM_RELEASE                                                   */
+/* Deferred COM_RELEASE and resource destroy                              */
 /* ---------------------------------------------------------------------- */
 
 struct npt_deferred_release {
    struct list_head head;
    uint64_t guest_id;
+   struct npt_resource *resource;   /* to unpin in place of guest_id */
    _Atomic uint32_t pending;
    uint32_t count;
    struct npt_ring_watch watch[];
@@ -1828,8 +1826,42 @@ npt_context_deferred_release_settle(struct npt_context *ctx,
    list_del(&d->head);
    mtx_unlock(&ctx->deferred_mutex);
 
-   npt_context_release_object(ctx, d->guest_id);
+   if (d->resource)
+      npt_context_unpin_resource(ctx, d->resource);
+   else
+      npt_context_release_object(ctx, d->guest_id);
    free(d);
+}
+
+static struct npt_deferred_release *
+npt_deferred_release_create(struct npt_context *ctx, uint32_t watches)
+{
+   struct npt_deferred_release *d =
+      malloc(sizeof(*d) + watches * sizeof(d->watch[0]));
+   if (!d)
+      return NULL;
+   d->guest_id = 0;
+   d->resource = NULL;
+   d->count = 0;
+   /* Held by the registration pass, so a watch settled by a fast ring
+    * cannot run the release before every watch is placed. */
+   atomic_init(&d->pending, 1);
+   mtx_lock(&ctx->deferred_mutex);
+   list_addtail(&d->head, &ctx->deferred_releases);
+   mtx_unlock(&ctx->deferred_mutex);
+   return d;
+}
+
+static void
+npt_deferred_release_watch(struct npt_deferred_release *d,
+                           struct npt_ring *ring, uint32_t seqno)
+{
+   struct npt_ring_watch *w = &d->watch[d->count++];
+   w->release = d;
+   w->resource = d->resource;
+   w->seqno = seqno;
+   atomic_fetch_add_explicit(&d->pending, 1, memory_order_relaxed);
+   npt_ring_watch_add(ring, w);
 }
 
 void
@@ -1850,20 +1882,13 @@ npt_context_release_object_ordered(struct npt_context *ctx,
     * seen its CREATE_RING. */
    mtx_lock(&ctx->ring_mutex);
    struct npt_deferred_release *d =
-      count ? malloc(sizeof(*d) + count * sizeof(d->watch[0])) : NULL;
+      count ? npt_deferred_release_create(ctx, count) : NULL;
    if (!d) {
       mtx_unlock(&ctx->ring_mutex);
       npt_context_release_object(ctx, guest_id);
       return;
    }
    d->guest_id = guest_id;
-   d->count = 0;
-   /* Held by this registration pass, so a watch settled by a fast ring
-    * cannot run the release before every watch is placed. */
-   atomic_store_explicit(&d->pending, 1, memory_order_relaxed);
-   mtx_lock(&ctx->deferred_mutex);
-   list_addtail(&d->head, &ctx->deferred_releases);
-   mtx_unlock(&ctx->deferred_mutex);
 
    for (uint32_t i = 0; i < count; i++) {
       /* A ring the guest named but the context path has not registered
@@ -1872,15 +1897,41 @@ npt_context_release_object_ordered(struct npt_context *ctx,
       struct npt_ring *r = npt_ring_lookup_wait_locked(ctx, wait[i].ring_id);
       if (!r || npt_seqno_ge(npt_ring_load_head(r), wait[i].seqno))
          continue;
-      struct npt_ring_watch *w = &d->watch[d->count++];
-      w->release = d;
-      w->seqno = wait[i].seqno;
-      atomic_fetch_add_explicit(&d->pending, 1, memory_order_relaxed);
-      npt_ring_watch_add(r, w);
+      npt_deferred_release_watch(d, r, wait[i].seqno);
    }
    mtx_unlock(&ctx->ring_mutex);
 
    npt_context_deferred_release_settle(ctx, d);
+}
+
+/* Keeps a resource about to leave the table for the rings that have not yet
+ * decoded all the guest published before it destroyed it: the guest frees a
+ * texture's pool blob right behind the UNMAP that copies out of it.  The
+ * caller settles the release returned.  NULL if no ring is behind. */
+static struct npt_deferred_release *
+npt_context_retire_resource(struct npt_context *ctx, struct npt_resource *res)
+{
+   struct npt_deferred_release *d = NULL;
+   mtx_lock(&ctx->ring_mutex);
+   const uint32_t rings = list_length(&ctx->rings);
+   list_for_each_entry(struct npt_ring, ring, &ctx->rings, head) {
+      const uint32_t tail = npt_ring_load_tail(ring);
+      const uint32_t behind = tail - npt_ring_load_head(ring);
+      if (!behind || behind > ring->buffer.size)
+         continue;
+      if (!d) {
+         d = npt_deferred_release_create(ctx, rings);
+         if (!d)
+            break;
+         d->resource = res;
+         mtx_lock(&ctx->resource_mutex);
+         res->pin_count++;
+         mtx_unlock(&ctx->resource_mutex);
+      }
+      npt_deferred_release_watch(d, ring, tail);
+   }
+   mtx_unlock(&ctx->ring_mutex);
+   return d;
 }
 
 struct npt_context *
@@ -2805,18 +2856,17 @@ npt_context_import_resource(struct npt_context *ctx,
 void
 npt_context_destroy_resource(struct npt_context *ctx, uint32_t res_id)
 {
-   /* Detach the hash entry first; the local `res` pointer survives as
-    * the stream-identity cookie for the ring scan below. */
-   mtx_lock(&ctx->resource_mutex);
-   struct hash_entry *entry =
-      _mesa_hash_table_search(ctx->resource_table, &res_id);
-   struct npt_resource *res = entry ? entry->data : NULL;
-   if (entry)
-      _mesa_hash_table_remove(ctx->resource_table, entry);
-   mtx_unlock(&ctx->resource_mutex);
-
+   struct npt_resource *res = npt_context_get_resource(ctx, res_id);
    if (!res)
       return;
+
+   /* Before the entry goes, so a ring always finds one or the other.  The
+    * local `res` survives as the stream-identity cookie for the ring scan
+    * below. */
+   struct npt_deferred_release *retired = npt_context_retire_resource(ctx, res);
+   mtx_lock(&ctx->resource_mutex);
+   _mesa_hash_table_remove_key(ctx->resource_table, &res_id);
+   mtx_unlock(&ctx->resource_mutex);
 
    /* Mark fatal if the resource is the active stream of the encoder
     * or any ring. */
@@ -2845,21 +2895,19 @@ npt_context_destroy_resource(struct npt_context *ctx, uint32_t res_id)
    list_for_each_entry_safe (struct npt_ring, ring, &doomed, head)
       npt_ring_stop_and_destroy(ctx, ring);
 
-   /* A D3D12 heap import, or a MAP/UNMAP copy on a ring thread, still
-    * uses this mapping, so munmapping it now is a use-after-free.  Park
-    * the detached entry as a zombie for the last unpin to free. */
+   /* A ring behind this destroy, a D3D12 heap import, or a MAP/UNMAP copy
+    * on a ring thread still uses this mapping.  Park the detached entry as
+    * a zombie for the last unpin to free. */
    mtx_lock(&ctx->resource_mutex);
    const uint32_t pins = res->pin_count;
    if (pins > 0)
       res->zombie = true;
    mtx_unlock(&ctx->resource_mutex);
 
-   if (pins > 0) {
-      npt_log("destroy_resource: res %u still pinned %u time(s); "
-              "DEFERRING munmap until the last unpin (zombie)",
-              res_id, pins);
+   if (retired)
+      npt_context_deferred_release_settle(ctx, retired);
+   if (pins > 0)
       return;
-   }
 
    if (!npt_context_cache_shm(ctx, res))
       npt_resource_free(res);

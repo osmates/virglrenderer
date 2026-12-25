@@ -87,11 +87,13 @@ struct npt_resource {
 
    /* Users of u.data or u.fd that outlive a resource_mutex section:
     * live ID3D12Heap imports aliasing it, an import in progress, a
-    * reply stream, and commands reading or writing it.  DESTROY_RESOURCE is a virtio control
-    * command, not ordered against ring commands, so it can arrive while
-    * any of these runs.  While nonzero the mapping must NOT be munmapped:
-    * destroy marks the entry `zombie` instead and the last unpin
-    * completes the free.  Both fields are guarded by resource_mutex. */
+    * reply stream, commands reading or writing it, and rings that have
+    * yet to decode what the guest published before its destroy.
+    * DESTROY_RESOURCE is a virtio control command, not ordered against
+    * ring commands, so it can arrive while any of these runs.  While
+    * nonzero the mapping must NOT be munmapped: destroy marks the entry
+    * `zombie` instead and the last unpin completes the free.  Both fields
+    * are guarded by resource_mutex. */
    uint32_t pin_count;
    bool zombie;
 };
@@ -444,8 +446,10 @@ void
 npt_context_free_detached_resource(struct npt_resource *res);
 
 /* Look up a resource and pin it inside one resource_mutex section, so a
- * concurrent destroy cannot free it between the lookup and the pin.  NULL
- * if absent.  Balanced by npt_context_unpin_resource. */
+ * concurrent destroy cannot free it between the lookup and the pin.  On a
+ * ring thread the id names what it named when the guest published the
+ * command: a resource destroyed since then, if there is one.  NULL if
+ * absent.  Balanced by npt_context_unpin_resource. */
 struct npt_resource *
 npt_context_pin_resource(struct npt_context *ctx, uint32_t res_id);
 
