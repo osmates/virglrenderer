@@ -166,6 +166,9 @@ struct npt_context {
 
    mtx_t resource_mutex;
    struct hash_table *resource_table;
+   /* of npt_renderer_set_resource_ops, NULL where nothing is behind */
+   const atomic_uint *resource_ops_sent;
+   const atomic_uint *resource_ops_handled;
 
    /* Zeroed memory of destroyed recyclable blobs, for the next blob of
     * the same size; guarded by resource_mutex. */
@@ -446,14 +449,21 @@ void
 npt_context_free_detached_resource(struct npt_resource *res);
 
 /* Look up a resource and pin it inside one resource_mutex section, so a
- * concurrent destroy cannot free it between the lookup and the pin.  On a
- * ring thread the id names what it named when the guest published the
- * command: a resource destroyed since then, if there is one.  NULL if
- * absent.  Balanced by npt_context_unpin_resource. */
+ * concurrent destroy cannot free it between the lookup and the pin.  NULL
+ * if absent.  Balanced by npt_context_unpin_resource. */
 struct npt_resource *
 npt_context_pin_resource(struct npt_context *ctx, uint32_t res_id);
 
-/* The same, NULL also if the resource is not mapped SHM. */
+/* Once the destroys and imports sent before this are handled: another
+ * context's resource can take a freed id while this one still has the old
+ * one's destroy to come.  Waits at most timeout_ms for the resource. */
+struct npt_resource *
+npt_context_wait_resource(struct npt_context *ctx, uint32_t res_id,
+                          int timeout_ms);
+
+/* Mapped SHM, NULL if it is anything else.  On a ring thread the id names
+ * what it named when the guest published the command: a resource destroyed
+ * since then, if there is one. */
 struct npt_resource *
 npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id);
 

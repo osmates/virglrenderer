@@ -443,3 +443,13 @@ render_state_destroy_resource(uint32_t ctx_id, uint32_t res_id)
       break;
    }
 }
+
+void
+render_state_set_resource_ops(UNUSED struct render_context *ctx)
+{
+#ifdef ENABLE_NEPTUNE
+   if (ctx->backend == RENDER_BACKEND_NEPTUNE)
+      npt_renderer_set_resource_ops(ctx->ctx_id, &ctx->resource_ops->sent,
+                                    &ctx->resource_ops->handled);
+#endif
+}

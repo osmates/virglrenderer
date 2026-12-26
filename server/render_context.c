@@ -180,6 +180,7 @@ render_context_dispatch_destroy_resource(struct render_context *ctx,
                                          UNUSED int fd_count)
 {
    render_state_destroy_resource(ctx->ctx_id, req->destroy_resource.res_id);
+   atomic_fetch_add(&ctx->resource_ops->handled, 1);
    return true;
 }
 
@@ -210,6 +211,7 @@ render_context_dispatch_import_resource(struct render_context *ctx,
          AHardwareBuffer_release(ahb);
          return false;
       }
+      atomic_fetch_add(&ctx->resource_ops->handled, 1);
       return true;
 #else
       return false;
@@ -222,8 +224,11 @@ render_context_dispatch_import_resource(struct render_context *ctx,
    }
 
    /* classic 3d resource with valid size reuses the blob import path here */
-   return render_state_import_resource(ctx->ctx_id, req->res_id, req->fd_type, fds[0],
-                                       NULL, req->size);
+   if (!render_state_import_resource(ctx->ctx_id, req->res_id, req->fd_type, fds[0],
+                                     NULL, req->size))
+      return false;
+   atomic_fetch_add(&ctx->resource_ops->handled, 1);
+   return true;
 }
 
 static bool
@@ -281,11 +286,15 @@ render_context_dispatch_init(struct render_context *ctx,
       return false;
 
    const struct render_context_op_init_request *req = &request->init;
-   const int timeline_count = req->shmem_size / sizeof(*ctx->shmem_timelines);
+   if (req->shmem_size < sizeof(*ctx->resource_ops))
+      return false;
+   const int timeline_count =
+      (req->shmem_size - sizeof(*ctx->resource_ops)) / sizeof(*ctx->shmem_timelines);
    const int shmem_fd = fds[0];
    const int fence_eventfd = fd_count > eventfd_index ? fds[eventfd_index] : -1;
 
-   void *shmem_ptr = mmap(NULL, req->shmem_size, PROT_WRITE, MAP_SHARED, shmem_fd, 0);
+   void *shmem_ptr = mmap(NULL, req->shmem_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                          shmem_fd, 0);
    if (shmem_ptr == MAP_FAILED)
       return false;
 
@@ -304,6 +313,8 @@ render_context_dispatch_init(struct render_context *ctx,
       atomic_store(&ctx->shmem_timelines[i], 0);
 
    ctx->timeline_count = timeline_count;
+   ctx->resource_ops = (void *)&ctx->shmem_timelines[timeline_count];
+   render_state_set_resource_ops(ctx);
 
    ctx->fence_eventfd = fence_eventfd;
 

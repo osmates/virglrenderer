@@ -32,6 +32,7 @@ struct render_context {
    atomic_uint *shmem_timelines;
 
    int timeline_count;
+   struct render_context_resource_ops *resource_ops;
 
    enum render_backend_type backend;
 

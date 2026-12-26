@@ -64,7 +64,6 @@ npt_shared_dxgi_to_virgl_format(uint32_t dxgi_format)
  * bridges the race; the budget stays well under dxgkrnl's ~2 s TDR
  * so a missing attach fails the open instead of wedging the ring. */
 #define NPT_SHARED_ATTACH_WAIT_MS   1000
-#define NPT_SHARED_ATTACH_POLL_MS   2
 
 /* CloseHandle analog for an NT-style shared handle (CreateSharedHandle
  * family); the backend's export is the authority on what owns what. */
@@ -279,14 +278,8 @@ npt_shared_open_res(struct npt_context *ctx, uint64_t device_id,
 
    /* Wait for the attach-forwarded resource.  Same-context opens hit
     * immediately (the blob create recorded it). */
-   struct npt_resource *res = NULL;
-   for (int waited_ms = 0;; waited_ms += NPT_SHARED_ATTACH_POLL_MS) {
-      res = npt_context_pin_resource(ctx, cmd->res_id);
-      if (res || waited_ms >= NPT_SHARED_ATTACH_WAIT_MS)
-         break;
-      thrd_sleep(&(struct timespec){
-                    .tv_nsec = NPT_SHARED_ATTACH_POLL_MS * 1000000L }, NULL);
-   }
+   struct npt_resource *res =
+      npt_context_wait_resource(ctx, cmd->res_id, NPT_SHARED_ATTACH_WAIT_MS);
    if (!res || res->fd_type != NPT_SHARED_FD_TYPE || res->u.fd < 0) {
       npt_log("shared: open: res_id %u not attached (found=%d type=%d)",
               cmd->res_id, res != NULL, res ? (int)res->fd_type : -1);

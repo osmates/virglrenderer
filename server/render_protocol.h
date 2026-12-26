@@ -6,6 +6,7 @@
 #ifndef RENDER_PROTOCOL_H
 #define RENDER_PROTOCOL_H
 
+#include <stdatomic.h>
 #include <stdint.h>
 
 #include "virgl_resource.h"
@@ -116,6 +117,14 @@ union render_client_op_request {
    struct render_client_op_reset_request reset;
    struct render_client_op_create_context_request create_context;
    struct render_client_op_destroy_context_request destroy_context;
+};
+
+/* At the end of the memory the init request brings, after the timelines.  The
+ * proxy counts a destroy or an import before it sends it, the context once it
+ * is done. */
+struct render_context_resource_ops {
+   atomic_uint sent;
+   atomic_uint handled;
 };
 
 struct render_context_op_header {

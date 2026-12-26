@@ -13,7 +13,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
+
+#include <directx-native/dxn_shared.h>
 
 #include "virgl_context.h"
 
@@ -778,6 +781,70 @@ test_unmap_behind_its_memorys_destroy(void)
    return 1;
 }
 
+static atomic_int opened;
+
+static HRESULT NPT_STDMETHODCALLTYPE
+device_open_shared(void *self, HANDLE handle, const GUID *riid, void **out)
+{
+   (void)self;
+   (void)riid;
+   const dxn_shared_texture *desc = (const void *)(uintptr_t)handle;
+   uint8_t *bytes = mmap(NULL, RING_SHM, PROT_READ, MAP_SHARED, desc->fd, 0);
+   if (bytes == MAP_FAILED)
+      return NPT_E_FAIL;
+   atomic_store(&opened, bytes[0]);
+   munmap(bytes, RING_SHM);
+   *out = new_fake(context_vtbl, true);
+   return 0;
+}
+
+static void *const open_device_vtbl[] = {
+   [0] = (void *)same_qi, [1] = (void *)same_ref, [2] = (void *)same_ref,
+   [NPT_VTBL_ID3D11Device_OpenSharedResource] = (void *)device_open_shared,
+};
+
+/* Another context's texture takes the id of one this context has yet to let
+ * go: the proxy sent the destroy and the import before the guest opened it. */
+static int
+test_open_ahead_of_its_import(void)
+{
+   static void *const *device = open_device_vtbl;
+   atomic_uint sent, handled;
+   atomic_init(&sent, 2);
+   atomic_init(&handled, 0);
+   atomic_store(&opened, 0);
+   struct npt_context *ctx = npt_context_create(1, retire_fence, 4, "test");
+   EXPECT(ctx && make_ring(ctx, TARGET) && make_shm(ctx, DATA_SHM_ID) &&
+          make_shm(ctx, DATA_SHM_ID + 1));
+   SEND(ctx, TARGET, struct npt_cmd_set_reply_stream, 0,
+        .header.cmd_type = TRANSPORT(CORE, SET_REPLY_STREAM),
+        .res_id = DATA_SHM_ID + 1, .size = RING_SHM);
+   ctx->resource_ops_sent = &sent;
+   ctx->resource_ops_handled = &handled;
+   npt_context_register_object(ctx, 30, &device, NPT_OBJECT_TYPE_ID3D11DEVICE);
+   memset(shm(ctx, DATA_SHM_ID), 1, RING_SHM);
+
+   SEND(ctx, TARGET, struct npt_cmd_shared_open_res, 30,
+        .header.cmd_type = TRANSPORT(SHARED, OPEN_RES),
+        .res_id = DATA_SHM_ID, .mint_object_id = 31,
+        .export_info.plane_count = 1,
+        .export_info.allocation_size = RING_SHM);
+   usleep(20000);
+   EXPECT(atomic_load(&opened) == 0);
+
+   npt_context_destroy_resource(ctx, DATA_SHM_ID);
+   atomic_fetch_add(&handled, 1);
+   EXPECT(make_shm(ctx, DATA_SHM_ID));
+   memset(shm(ctx, DATA_SHM_ID), 2, RING_SHM);
+   atomic_fetch_add(&handled, 1);
+
+   EXPECT(wait_drained(ctx, TARGET));
+   EXPECT(atomic_load(&opened) == 2);
+   EXPECT(!ctx->cs_fatal_error);
+   npt_context_destroy(ctx);
+   return 1;
+}
+
 static int
 test_reply_stream_set_while_its_memory_goes(void)
 {
@@ -837,6 +904,7 @@ main(void)
    RUN_TEST(test_query_poll_outlives_its_context);
    RUN_TEST(test_unmap_while_another_ring_discards);
    RUN_TEST(test_unmap_behind_its_memorys_destroy);
+   RUN_TEST(test_open_ahead_of_its_import);
    RUN_TEST(test_reply_stream_set_while_its_memory_goes);
    RUN_TEST(test_object_released_under_a_call);
    printf("%d/%d passed\n", tests_run - tests_failed, tests_run);

@@ -60,6 +60,8 @@ struct proxy_context {
 
    mtx_t timeline_mutex;
    struct proxy_timeline timelines[PROXY_CONTEXT_TIMELINE_COUNT];
+   struct render_context_resource_ops *resource_ops;
+   uint32_t resource_ops_sent;
    /* which timelines have fences */
    uint64_t timeline_busy_mask;
    /* this points a region of shmem updated by the render worker */

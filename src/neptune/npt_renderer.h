@@ -10,6 +10,7 @@
 
 #include "config.h"
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -88,5 +89,10 @@ npt_renderer_import_resource(uint32_t ctx_id,
 
 void
 npt_renderer_destroy_resource(uint32_t ctx_id, uint32_t res_id);
+
+/* Counters of the destroys and imports sent to this process and handled. */
+void
+npt_renderer_set_resource_ops(uint32_t ctx_id, const atomic_uint *sent,
+                              const atomic_uint *handled);
 
 #endif /* NPT_RENDERER_H */

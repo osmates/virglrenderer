@@ -379,3 +379,15 @@ npt_renderer_destroy_resource(uint32_t ctx_id, uint32_t res_id)
 
    npt_context_destroy_resource(ctx, res_id);
 }
+
+void
+npt_renderer_set_resource_ops(uint32_t ctx_id, const atomic_uint *sent,
+                              const atomic_uint *handled)
+{
+   struct npt_context *ctx = npt_renderer_lookup_context(ctx_id);
+   if (!ctx)
+      return;
+
+   ctx->resource_ops_sent = sent;
+   ctx->resource_ops_handled = handled;
+}

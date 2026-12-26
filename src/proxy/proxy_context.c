@@ -462,6 +462,13 @@ add_required_seals_to_fd(int fd)
 #endif
 }
 
+/* A context can write what it shares, so the count is the proxy's own. */
+static void
+proxy_context_count_resource_op(struct proxy_context *ctx)
+{
+   atomic_store(&ctx->resource_ops->sent, ++ctx->resource_ops_sent);
+}
+
 static void
 proxy_context_destroy_resource(struct proxy_context *ctx, uint32_t res_id)
 {
@@ -469,6 +476,7 @@ proxy_context_destroy_resource(struct proxy_context *ctx, uint32_t res_id)
       .header.op = RENDER_CONTEXT_OP_DESTROY_RESOURCE,
       .res_id = res_id,
    };
+   proxy_context_count_resource_op(ctx);
    if (!proxy_socket_send_request(&ctx->socket, &req, sizeof(req)))
       proxy_log("failed to destroy res %d", res_id);
 }
@@ -629,6 +637,7 @@ proxy_context_attach_resource(struct virgl_context *base, struct virgl_resource 
          .size = res->map_size,
          .has_ahb = true,
       };
+      proxy_context_count_resource_op(ctx);
       if (!proxy_socket_send_request(&ctx->socket, &req, sizeof(req))) {
          proxy_log("failed to attach AHB res %d", res_id);
          return;
@@ -692,6 +701,7 @@ proxy_context_attach_resource(struct virgl_context *base, struct virgl_resource 
       .fd_type = res_fd_type,
       .size = res_size,
    };
+   proxy_context_count_resource_op(ctx);
    if (proxy_socket_send_request_with_fds(&ctx->socket, &req, sizeof(req), &res_fd, 1))
       proxy_context_resource_add(ctx, res_id);
    else
@@ -817,6 +827,9 @@ proxy_context_init_timelines(struct proxy_context *ctx)
    }
 
    ctx->timeline_seqnos = timeline_seqnos;
+   ctx->resource_ops = (void *)&timeline_seqnos[PROXY_CONTEXT_TIMELINE_COUNT];
+   atomic_init(&ctx->resource_ops->sent, 0);
+   atomic_init(&ctx->resource_ops->handled, 0);
 
    return true;
 }
@@ -850,7 +863,8 @@ fail:
 static bool
 proxy_context_init_shmem(struct proxy_context *ctx)
 {
-   const size_t shmem_size = sizeof(*ctx->timeline_seqnos) * PROXY_CONTEXT_TIMELINE_COUNT;
+   const size_t shmem_size = sizeof(*ctx->timeline_seqnos) * PROXY_CONTEXT_TIMELINE_COUNT +
+                             sizeof(*ctx->resource_ops);
    ctx->shmem.fd = alloc_memfd("proxy-ctx", shmem_size, &ctx->shmem.ptr);
    if (ctx->shmem.fd < 0)
       return false;

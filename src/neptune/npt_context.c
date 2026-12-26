@@ -167,11 +167,12 @@ npt_context_free_detached_resource(struct npt_resource *res)
    npt_resource_free(res);
 }
 
-struct npt_resource *
-npt_context_pin_resource(struct npt_context *ctx, uint32_t res_id)
-{
-   struct npt_resource *retired = npt_ring_find_retired(npt_ring_current(), res_id);
+#define NPT_RESOURCE_POLL_MS 2
 
+static struct npt_resource *
+npt_context_pin(struct npt_context *ctx, uint32_t res_id,
+                struct npt_resource *retired)
+{
    mtx_lock(&ctx->resource_mutex);
    const struct hash_entry *entry =
       retired ? NULL : _mesa_hash_table_search(ctx->resource_table, &res_id);
@@ -184,9 +185,36 @@ npt_context_pin_resource(struct npt_context *ctx, uint32_t res_id)
 }
 
 struct npt_resource *
+npt_context_pin_resource(struct npt_context *ctx, uint32_t res_id)
+{
+   return npt_context_pin(ctx, res_id, NULL);
+}
+
+struct npt_resource *
+npt_context_wait_resource(struct npt_context *ctx, uint32_t res_id,
+                          int timeout_ms)
+{
+   const uint32_t sent =
+      ctx->resource_ops_sent ? atomic_load(ctx->resource_ops_sent) : 0;
+   for (int waited_ms = 0;; waited_ms += NPT_RESOURCE_POLL_MS) {
+      const bool handled =
+         !ctx->resource_ops_handled ||
+         (int32_t)(atomic_load(ctx->resource_ops_handled) - sent) >= 0;
+      struct npt_resource *res =
+         handled ? npt_context_pin_resource(ctx, res_id) : NULL;
+      if (res || waited_ms >= timeout_ms)
+         return res;
+      thrd_sleep(&(struct timespec){
+                    .tv_nsec = NPT_RESOURCE_POLL_MS * 1000000L }, NULL);
+   }
+}
+
+struct npt_resource *
 npt_context_pin_shm_resource(struct npt_context *ctx, uint32_t res_id)
 {
-   struct npt_resource *res = npt_context_pin_resource(ctx, res_id);
+   struct npt_resource *res =
+      npt_context_pin(ctx, res_id,
+                      npt_ring_find_retired(npt_ring_current(), res_id));
    if (res && (res->fd_type != VIRGL_RESOURCE_FD_SHM || !res->u.data)) {
       npt_context_unpin_resource(ctx, res);
       return NULL;

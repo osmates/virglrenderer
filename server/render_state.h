@@ -60,4 +60,7 @@ render_state_import_resource(uint32_t ctx_id,
 void
 render_state_destroy_resource(uint32_t ctx_id, uint32_t res_id);
 
+void
+render_state_set_resource_ops(struct render_context *ctx);
+
 #endif /* RENDER_STATE_H */

@@ -986,6 +986,46 @@ test_early_fences_retire_once(void)
    return 1;
 }
 
+/* An import and a destroy are counted before they go out, from the proxy's own
+ * count, whatever the context writes. */
+static int
+test_resource_ops_are_counted_first(void)
+{
+   struct peer peer;
+   EXPECT(peer_start(&peer));
+   const size_t timelines = sizeof(atomic_uint) * PROXY_CONTEXT_TIMELINE_COUNT;
+   uint8_t *page = mmap(NULL, timelines + sizeof(struct render_context_resource_ops),
+                        PROT_READ | PROT_WRITE, MAP_SHARED, peer.shmem_fd, 0);
+   EXPECT(page != MAP_FAILED);
+   struct render_context_resource_ops *ops = (void *)(page + timelines);
+   EXPECT(ops->sent == 0 && ops->handled == 0);
+
+   const int fd = allocate(&peer, MB);
+   EXPECT(fd >= 0);
+   struct virgl_resource res = {
+      .res_id = 7, .fd_type = VIRGL_RESOURCE_FD_SHM, .fd = fd, .map_size = MB
+   };
+   struct render_context_op_import_resource_request import;
+   int import_fd;
+   peer.base->attach_resource(peer.base, &res);
+   EXPECT(ops->sent == 1);
+   EXPECT(take_request(&peer, &import, sizeof(import), &import_fd, 1));
+   EXPECT(import.header.op == RENDER_CONTEXT_OP_IMPORT_RESOURCE && import.res_id == 7);
+   close(import_fd);
+
+   ops->sent = 1000;
+   struct render_context_op_destroy_resource_request destroy;
+   peer.base->detach_resource(peer.base, &res);
+   EXPECT(ops->sent == 2);
+   EXPECT(take_request(&peer, &destroy, sizeof(destroy), NULL, 0));
+   EXPECT(destroy.header.op == RENDER_CONTEXT_OP_DESTROY_RESOURCE && destroy.res_id == 7);
+
+   munmap(page, timelines + sizeof(*ops));
+   close(fd);
+   peer_stop(&peer);
+   return 1;
+}
+
 static int
 test_waiting_replies_are_taken_past_the_deadline(void)
 {
@@ -1114,6 +1154,7 @@ main(void)
    RUN_TEST(test_waiting_replies_are_taken_past_the_deadline);
    RUN_TEST(test_unread_fences_are_cut_off);
    RUN_TEST(test_early_fences_retire_once);
+   RUN_TEST(test_resource_ops_are_counted_first);
    RUN_TEST(test_gone_context_leaves_the_proxy_idle);
    RUN_TEST(test_flooded_eventfd_ends_with_the_context);
    RUN_TEST(test_silent_server_makes_no_context);
