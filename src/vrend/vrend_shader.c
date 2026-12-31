@@ -1749,6 +1749,10 @@ iter_declaration(struct tgsi_iterate_context *iter,
                                             ctx->key->fs.cbufs_unsigned_int_bitmask,
                                             ctx->outputs[i].sid);
             name_prefix = ctx->key->fs.logicop_enabled ? "fsout_tmp" : "fsout";
+            /* A layout in GLES's shader wins over glBindFragDataLocationIndexed,
+             * and this second color is buffer 0's for dual source blending. */
+            if (ctx->outputs[i].sid == 1)
+               ctx->write_all_cbufs = false;
          } else {
             if (ctx->glsl_ver_required < 140) {
                ctx->outputs[i].glsl_no_index = true;
