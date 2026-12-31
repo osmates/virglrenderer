@@ -695,12 +695,15 @@ npt_resource_map_pinned(struct npt_context *ctx,
    const bool external = external_cookie != NPT_EXTERNAL_COOKIE_NONE;
    const uint32_t mapped_size = external ? 0 : (uint32_t)bound;
 
-   /* UNMAP copies the whole slot back, so a write map starts from the
-    * contents too: D3D keeps what the caller leaves unwritten. */
+   /* UNMAP copies the whole slot back, so a D3D11 write map starts from the
+    * contents too: D3D keeps what the caller leaves unwritten.  A D3D12 one
+    * re-arms a map the app still writes through, and the guest doesn't wait
+    * for it: a copy here would put old bytes over new ones. */
    const bool prefill =
       (access_flags & NPT_MAP_ACCESS_READ) ||
-      !(access_flags & (NPT_MAP_ACCESS_DISCARD | NPT_MAP_ACCESS_NO_OVERWRITE |
-                        NPT_MAP_ACCESS_PERSISTENT));
+      (context_id &&
+       !(access_flags & (NPT_MAP_ACCESS_DISCARD | NPT_MAP_ACCESS_NO_OVERWRITE |
+                         NPT_MAP_ACCESS_PERSISTENT)));
    if (prefill && !external)
       memcpy((uint8_t *)shmem_res->u.data + shmem_offset, mapped.pData,
              mapped_size);

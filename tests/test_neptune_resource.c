@@ -688,8 +688,8 @@ test_map_write_keeps_the_rest(void)
    EXPECT(untouched(tex->mem, 16, SHM_SIZE));
 
    memset(shm(ctx), 0x55, SHM_SIZE);
-   EXPECT(map(ctx, 0, 30, NPT_MAP_ACCESS_WRITE, SHM_SIZE, 0,
-              &mapped_size) == NPT_S_OK);
+   EXPECT(map(ctx, 0, 30, NPT_MAP_ACCESS_READ | NPT_MAP_ACCESS_WRITE, SHM_SIZE,
+              0, &mapped_size) == NPT_S_OK);
    memset(shm(ctx), 0x11, 16);
    EXPECT(unmap(ctx, 0, 30, SHM_SIZE) == NPT_S_OK);
    EXPECT(buf->mem[0] == 0x11 && buf->mem[15] == 0x11);
@@ -699,6 +699,32 @@ test_map_write_keeps_the_rest(void)
    fake_free(buf);
    fake_free(tex);
    fake_free(dc);
+   return 1;
+}
+
+/* The guest re-arms a D3D12 buffer's map before each submission and doesn't
+ * wait, so what the app writes meanwhile reaches the slot before the map. */
+static int
+test_remap_d3d12_keeps_the_guests_writes(void)
+{
+   struct npt_context *ctx = make_context();
+   EXPECT(ctx);
+   struct fake *buf = buffer12(4096, SHM_SIZE);
+   npt_context_register_object(ctx, 30, buf, NPT_OBJECT_TYPE_ID3D12RESOURCE);
+
+   uint32_t mapped_size = 0;
+   EXPECT(map(ctx, 0, 30, NPT_MAP_ACCESS_READ | NPT_MAP_ACCESS_WRITE, SHM_SIZE,
+              0, &mapped_size) == NPT_S_OK);
+   EXPECT(unmap(ctx, 0, 30, SHM_SIZE) == NPT_S_OK);
+   memset(shm(ctx), 0x11, 16);
+   EXPECT(map(ctx, 0, 30, NPT_MAP_ACCESS_WRITE, SHM_SIZE, 0,
+              &mapped_size) == NPT_S_OK);
+   EXPECT(unmap(ctx, 0, 30, SHM_SIZE) == NPT_S_OK);
+   EXPECT(buf->mem[0] == 0x11 && buf->mem[15] == 0x11);
+   EXPECT(untouched(buf->mem, 16, SHM_SIZE));
+
+   npt_context_destroy(ctx);
+   fake_free(buf);
    return 1;
 }
 
@@ -858,6 +884,7 @@ main(void)
    RUN_TEST(test_map_d3d11_texture_bounded_by_pitches);
    RUN_TEST(test_map_d3d11_texture_past_32_bits);
    RUN_TEST(test_map_write_keeps_the_rest);
+   RUN_TEST(test_remap_d3d12_keeps_the_guests_writes);
    RUN_TEST(test_unmap_after_the_buffer_moved);
    RUN_TEST(test_unmap_window_past_the_memory);
    RUN_TEST(test_release_ends_the_mapping);
