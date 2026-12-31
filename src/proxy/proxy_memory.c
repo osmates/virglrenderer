@@ -240,6 +240,8 @@ proxy_memory_allocate(struct proxy_memory *mem, uint64_t size)
    if (!proxy_memory_fits_locked(mem, size))
       proxy_memory_sweep_all_locked();
    const bool fits = proxy_memory_fits_locked(mem, size);
+   const uint64_t counted = memory.counted, bytes = memory.bytes, limit = memory.limit;
+   const uint32_t count = memory.count;
    if (fits) {
       memory.count++;
       memory.bytes += size;
@@ -247,7 +249,9 @@ proxy_memory_allocate(struct proxy_memory *mem, uint64_t size)
    proxy_memory_unlock();
 
    if (!fits) {
-      proxy_log("refused a context %" PRIu64 " bytes of shared memory", size);
+      virgl_warn("refused process %d %" PRIu64 " bytes of shared memory: the contexts hold %" PRIu64
+                 " MiB and %" PRIu64 " MiB in %u shared objects, and may hold %" PRIu64 " MiB\n",
+                 (int)mem->pid, size, counted >> 20, bytes >> 20, count, limit >> 20);
       free(object);
       return -1;
    }
