@@ -13180,6 +13180,32 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
    }
 }
 
+static uint32_t vrend_max_texture_samplers(void)
+{
+   static const struct {
+      GLenum limit;
+      enum features_id feature;
+   } stages[] = {
+      { GL_MAX_TEXTURE_IMAGE_UNITS, feat_last },
+      { GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS, feat_last },
+      { GL_MAX_GEOMETRY_TEXTURE_IMAGE_UNITS, feat_geometry_shader },
+      { GL_MAX_TESS_CONTROL_TEXTURE_IMAGE_UNITS, feat_tessellation },
+      { GL_MAX_TESS_EVALUATION_TEXTURE_IMAGE_UNITS, feat_tessellation },
+      { GL_MAX_COMPUTE_TEXTURE_IMAGE_UNITS, feat_compute_shader },
+   };
+   uint32_t samplers = PIPE_MAX_SAMPLERS;
+
+   for (uint32_t i = 0; i < ARRAY_SIZE(stages); i++) {
+      if (stages[i].feature != feat_last && !has_feature(stages[i].feature))
+         continue;
+      GLint max = 0;
+      glGetIntegerv(stages[i].limit, &max);
+      if (max > 0)
+         samplers = MIN2(samplers, (uint32_t)max);
+   }
+   return samplers;
+}
+
 static void vrend_renderer_fill_caps_v2(int gl_ver, int gles_ver,  union virgl_caps *caps)
 {
    GLint max;
@@ -13598,15 +13624,11 @@ static void vrend_renderer_fill_caps_v2(int gl_ver, int gles_ver,  union virgl_c
       caps->v2.max_anisotropy = MIN2(max_aniso, 16.0);
    }
 
-   /* BUGFIX: original support for this cap was broken. It was _supposed_ to
-    * inform a guest-side client's query for GL_MAX_TEXTURE_IMAGE_UNITS, but
-    * only ever informed gallium's internal query for
-    * PIPE_SHADER_CAP_MAX_TEXTURE_SAMPLERS. This caused crashes on Mali.
-    *
-    * Now we send the "correct" value, to ensure good behavior from old guest
-    * drivers, but it is not "useful" for any other purpose.
+   /* The guest takes this for every stage's samplers and for its own
+    * GL_MAX_TEXTURE_IMAGE_UNITS: a program with more than the host's units
+    * doesn't link. Its driver overruns its arrays above PIPE_MAX_SAMPLERS.
     */
-   caps->v2.max_texture_samplers = PIPE_MAX_SAMPLERS;
+   caps->v2.max_texture_samplers = vrend_max_texture_samplers();
 
    if (has_feature(feat_ubo)) {
       glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &max);
